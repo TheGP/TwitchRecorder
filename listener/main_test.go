@@ -136,7 +136,7 @@ func TestWatchedStatusPersistsAndBulkUpdate(t *testing.T) {
 	}
 }
 
-func TestProgressPersistsUntilWatched(t *testing.T) {
+func TestProgressPersistsIncludingWatchedRecordings(t *testing.T) {
 	dir := t.TempDir()
 	name := "alpha-2026-09-21.ts"
 	if err := os.WriteFile(filepath.Join(dir, name), []byte("sample"), 0600); err != nil {
@@ -152,7 +152,7 @@ func TestProgressPersistsUntilWatched(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	request := httptest.NewRequest(http.MethodPatch, "/api/progress", strings.NewReader(`{"name":"alpha-2026-09-21.ts","seconds":65.5}`))
+	request := httptest.NewRequest(http.MethodPatch, "/api/progress", strings.NewReader(`{"name":"alpha-2026-09-21.ts","seconds":65.5,"stamp":{"revision":0,"client":"test","sequence":1}}`))
 	response := httptest.NewRecorder()
 	mux.ServeHTTP(response, request)
 	if response.Code != http.StatusOK {
@@ -162,7 +162,7 @@ func TestProgressPersistsUntilWatched(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, progress := reloaded.status(name); progress != 65.5 {
+	if _, progress, _ := reloaded.status(name); progress != 65.5 {
 		t.Fatalf("progress after reload = %v, want 65.5", progress)
 	}
 	serverApp.store = reloaded
@@ -188,8 +188,18 @@ func TestProgressPersistsUntilWatched(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if watched, progress := reloaded.status(name); !watched || progress != 0 {
-		t.Fatalf("watched recording kept progress: watched=%v progress=%v", watched, progress)
+	if watched, progress, _ := reloaded.status(name); !watched || progress != 65.5 {
+		t.Fatalf("marking watched lost progress: watched=%v progress=%v", watched, progress)
+	}
+	if _, err := reloaded.setProgress(name, 80, progressStamp{Revision: 1, Client: "test", Sequence: 2}); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err = loadWatched(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if watched, progress, _ := reloaded.status(name); !watched || progress != 80 {
+		t.Fatalf("watched recording cannot resume: watched=%v progress=%v", watched, progress)
 	}
 }
 
@@ -225,10 +235,10 @@ func TestFavoritesPersistAndProtectRecordingAndChat(t *testing.T) {
 	if !store.isWatched("beta-2026-09-21.ts") {
 		t.Fatal("favorite update lost existing watched status")
 	}
-	if _, progress := store.status(name); progress != 65.5 {
+	if _, progress, _ := store.status(name); progress != 65.5 {
 		t.Fatalf("favorite update lost progress: %v", progress)
 	}
-	if err := store.setProgress(name, 70); err != nil {
+	if _, err := store.setProgress(name, 70, progressStamp{Client: "test", Sequence: 1}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.set([]string{name}, true); err != nil {

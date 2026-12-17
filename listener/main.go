@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -30,20 +32,24 @@ import (
 var webFiles embed.FS
 
 type config struct {
-	MediaDir      string `json:"media_dir"`
-	ListenAddr    string `json:"listen_addr"`
-	LANListenAddr string `json:"lan_listen_addr,omitempty"`
+	MediaDir        string `json:"media_dir"`
+	ListenAddr      string `json:"listen_addr"`
+	LANListenAddr   string `json:"lan_listen_addr,omitempty"`
+	LANPasswordHash string `json:"lan_password_hash,omitempty"`
+	LANCertFile     string `json:"lan_cert_file,omitempty"`
+	LANKeyFile      string `json:"lan_key_file,omitempty"`
 }
 
 type recording struct {
-	Name      string     `json:"name"`
-	Size      int64      `json:"size"`
-	Modified  time.Time  `json:"modified"`
-	Watched   bool       `json:"watched"`
-	Favorite  bool       `json:"favorite"`
-	Progress  float64    `json:"progress,omitempty"`
-	HasChat   bool       `json:"has_chat"`
-	Bookmarks []bookmark `json:"bookmarks,omitempty"`
+	Name          string        `json:"name"`
+	Size          int64         `json:"size"`
+	Modified      time.Time     `json:"modified"`
+	Watched       bool          `json:"watched"`
+	Favorite      bool          `json:"favorite"`
+	Progress      float64       `json:"progress,omitempty"`
+	ProgressStamp progressStamp `json:"progress_stamp"`
+	HasChat       bool          `json:"has_chat"`
+	Bookmarks     []bookmark    `json:"bookmarks,omitempty"`
 }
 
 type mediaInfo struct {
@@ -62,16 +68,27 @@ type avatarInfo struct {
 	expires time.Time
 }
 
+var progressClientID = regexp.MustCompile(`^[a-zA-Z0-9-]{1,64}$`)
+
 var twitchLogin = regexp.MustCompile(`^[a-z0-9_]{1,25}$`)
 var imageTag = regexp.MustCompile(`(?i)<meta\b[^>]*\b(?:property|name)=["'](?:og:image|twitter:image)["'][^>]*>`)
 var imageContent = regexp.MustCompile(`(?i)\bcontent=["']([^"']+)["']`)
 
 type watchedFile struct {
-	Watched   map[string]bool       `json:"watched"`
-	Progress  map[string]float64    `json:"progress,omitempty"`
-	Favorites map[string]bool       `json:"favorites,omitempty"`
-	Bookmarks map[string][]bookmark `json:"bookmarks,omitempty"`
+	Watched        map[string]bool          `json:"watched"`
+	Progress       map[string]float64       `json:"progress,omitempty"`
+	ProgressStamps map[string]progressStamp `json:"progress_stamps,omitempty"`
+	Favorites      map[string]bool          `json:"favorites,omitempty"`
+	Bookmarks      map[string][]bookmark    `json:"bookmarks,omitempty"`
 }
+
+type progressStamp struct {
+	Revision uint64 `json:"revision"`
+	Client   string `json:"client"`
+	Sequence uint64 `json:"sequence"`
+}
+
+var errStaleProgress = errors.New("newer listening progress is already saved; reload the player")
 
 type watchedStore struct {
 	mu   sync.Mutex
@@ -152,6 +169,19 @@ func run(configPath string) error {
 	if err != nil {
 		return err
 	}
+	var lanTLS *tls.Config
+	var lanHandler http.Handler = mux
+	if cfg.LANPasswordHash != "" {
+		lanHandler, err = newLANPasswordGate(cfg.LANPasswordHash, mux)
+		if err != nil {
+			return fmt.Errorf("LAN password configuration: %w", err)
+		}
+		certificate, err := tls.LoadX509KeyPair(cfg.LANCertFile, cfg.LANKeyFile)
+		if err != nil {
+			return fmt.Errorf("protected LAN access requires a TLS certificate and key: %w", err)
+		}
+		lanTLS = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{certificate}}
+	}
 	listeners := make([]net.Listener, 0, len(addresses))
 	defer func() {
 		for _, listener := range listeners {
@@ -172,12 +202,19 @@ func run(configPath string) error {
 	serverErrors := make(chan error, len(listeners))
 	for i, listener := range listeners {
 		addr := addresses[i]
+		handler := http.Handler(mux)
+		scheme := "http"
+		if addr != cfg.ListenAddr && lanTLS != nil {
+			listener = tls.NewListener(listener, lanTLS)
+			handler = lanHandler
+			scheme = "https"
+		}
 		server := &http.Server{
 			Addr:              addr,
-			Handler:           localHostOnly(addr, mux),
+			Handler:           localHostOnly(addr, handler),
 			ReadHeaderTimeout: 5 * time.Second,
 		}
-		log.Printf("Listening at http://%s; media folder %s", addr, mediaDir)
+		log.Printf("Listening at %s://%s; media folder %s", scheme, addr, mediaDir)
 		go func() { serverErrors <- server.Serve(listener) }()
 	}
 	return <-serverErrors
@@ -212,7 +249,11 @@ func localHostOnly(addr string, next http.Handler) http.Handler {
 			return
 		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+addr {
+			scheme := "http"
+			if r.TLS != nil {
+				scheme = "https"
+			}
+			if origin := r.Header.Get("Origin"); origin != "" && origin != scheme+"://"+addr {
 				http.Error(w, "cross-origin writes are not allowed", http.StatusForbidden)
 				return
 			}
@@ -261,10 +302,10 @@ func (a *app) files() ([]recording, error) {
 		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		watched, progress := a.store.status(name)
+		watched, progress, stamp := a.store.status(name)
 		chatInfo, chatErr := os.Lstat(chatPath(filepath.Join(a.dir, name)))
 		hasChat := chatErr == nil && chatInfo.Mode().IsRegular()
-		files = append(files, recording{Name: name, Size: info.Size(), Modified: info.ModTime(), Watched: watched, Favorite: a.store.isFavorite(name), Progress: progress, HasChat: hasChat, Bookmarks: a.store.bookmarks(name)})
+		files = append(files, recording{Name: name, Size: info.Size(), Modified: info.ModTime(), Watched: watched, Favorite: a.store.isFavorite(name), Progress: progress, ProgressStamp: stamp, HasChat: hasChat, Bookmarks: a.store.bookmarks(name)})
 	}
 	sort.Slice(files, func(i, j int) bool {
 		if files[i].Modified.Equal(files[j].Modified) {
@@ -453,8 +494,9 @@ func (a *app) favoriteHandler(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) progressHandler(w http.ResponseWriter, r *http.Request) {
 	var request struct {
-		Name    string  `json:"name"`
-		Seconds float64 `json:"seconds"`
+		Name    string         `json:"name"`
+		Seconds float64        `json:"seconds"`
+		Stamp   *progressStamp `json:"stamp"`
 	}
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	decoder.DisallowUnknownFields()
@@ -466,11 +508,20 @@ func (a *app) progressHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "recording not found", http.StatusBadRequest)
 		return
 	}
-	if err := a.store.setProgress(request.Name, request.Seconds); err != nil {
+	if request.Stamp == nil || !progressClientID.MatchString(request.Stamp.Client) || request.Stamp.Sequence == 0 || request.Stamp.Sequence > 1<<53-1 || request.Stamp.Revision > 1<<53-1 {
+		http.Error(w, "reload the player to save progress", http.StatusBadRequest)
+		return
+	}
+	stamp, err := a.store.setProgress(request.Name, request.Seconds, *request.Stamp)
+	if errors.Is(err, errStaleProgress) {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	if err != nil {
 		http.Error(w, "cannot save progress", http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, map[string]bool{"saved": true})
+	writeJSON(w, map[string]any{"seconds": request.Seconds, "stamp": stamp})
 }
 
 func (a *app) infoHandler(w http.ResponseWriter, r *http.Request) {
@@ -710,7 +761,7 @@ func (a *app) streamHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func loadWatched(path string) (*watchedStore, error) {
-	store := &watchedStore{path: path, data: watchedFile{Watched: make(map[string]bool), Progress: make(map[string]float64), Favorites: make(map[string]bool)}}
+	store := &watchedStore{path: path, data: watchedFile{Watched: make(map[string]bool), Progress: make(map[string]float64), ProgressStamps: make(map[string]progressStamp), Favorites: make(map[string]bool)}}
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return store, nil
@@ -726,6 +777,9 @@ func loadWatched(path string) (*watchedStore, error) {
 	}
 	if store.data.Progress == nil {
 		store.data.Progress = make(map[string]float64)
+	}
+	if store.data.ProgressStamps == nil {
+		store.data.ProgressStamps = make(map[string]progressStamp)
 	}
 	if store.data.Favorites == nil {
 		store.data.Favorites = make(map[string]bool)
@@ -760,14 +814,14 @@ func (s *watchedStore) setFavorite(name string, favorite bool) error {
 }
 
 func (s *watchedStore) isWatched(name string) bool {
-	checked, _ := s.status(name)
+	checked, _, _ := s.status(name)
 	return checked
 }
 
-func (s *watchedStore) status(name string) (bool, float64) {
+func (s *watchedStore) status(name string) (bool, float64, progressStamp) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.data.Watched[name], s.data.Progress[name]
+	return s.data.Watched[name], s.data.Progress[name], s.data.ProgressStamps[name]
 }
 
 func (s *watchedStore) set(names []string, watched bool) error {
@@ -777,28 +831,27 @@ func (s *watchedStore) set(names []string, watched bool) error {
 	for name, value := range s.data.Watched {
 		next[name] = value
 	}
-	progress := make(map[string]float64, len(s.data.Progress))
-	for name, value := range s.data.Progress {
-		progress[name] = value
-	}
 	for _, name := range names {
 		if watched {
 			next[name] = true
-			delete(progress, name)
 		} else {
 			delete(next, name)
 		}
 	}
 	state := s.data
-	state.Watched, state.Progress = next, progress
+	state.Watched = next
 	return s.save(state)
 }
 
-func (s *watchedStore) setProgress(name string, seconds float64) error {
+func (s *watchedStore) setProgress(name string, seconds float64, stamp progressStamp) (progressStamp, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.data.Watched[name] {
-		return nil
+	current := s.data.ProgressStamps[name]
+	// Saves from one page can arrive in any order. A different page or device
+	// must have read the current revision before it can take over saving.
+	if (stamp.Client == current.Client && stamp.Sequence <= current.Sequence) ||
+		(stamp.Client != current.Client && stamp.Revision != current.Revision) || stamp.Revision > current.Revision {
+		return current, errStaleProgress
 	}
 	progress := make(map[string]float64, len(s.data.Progress))
 	for key, value := range s.data.Progress {
@@ -811,13 +864,16 @@ func (s *watchedStore) setProgress(name string, seconds float64) error {
 	}
 	next := s.data
 	next.Progress = progress
-	return s.save(next)
+	next.ProgressStamps = maps.Clone(s.data.ProgressStamps)
+	stamp.Revision = current.Revision + 1
+	next.ProgressStamps[name] = stamp
+	return stamp, s.save(next)
 }
 
 func (s *watchedStore) remove(name string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.data.Watched[name] && s.data.Progress[name] == 0 && len(s.data.Bookmarks[name]) == 0 {
+	if !s.data.Watched[name] && s.data.Progress[name] == 0 && len(s.data.Bookmarks[name]) == 0 && s.data.ProgressStamps[name].Revision == 0 {
 		return nil
 	}
 	checked := make(map[string]bool, len(s.data.Watched))
@@ -840,6 +896,8 @@ func (s *watchedStore) remove(name string) error {
 	}
 	next := s.data
 	next.Watched, next.Progress, next.Bookmarks = checked, progress, bookmarks
+	next.ProgressStamps = maps.Clone(s.data.ProgressStamps)
+	delete(next.ProgressStamps, name)
 	return s.save(next)
 }
 

@@ -10,12 +10,18 @@ const el = Object.fromEntries([
 ].map((id) => [id, document.getElementById(id)]));
 
 const localStateKey = "twitch-listener-player-v1";
+const localPositionsKey = "twitch-listener-positions-v1";
+const storedPositions = readLocalState(localPositionsKey);
+const localPositions = storedPositions && typeof storedPositions === "object" && !Array.isArray(storedPositions) ? storedPositions : {};
+const progressSaves = new Map();
+const progressClient = Array.from(crypto.getRandomValues(new Uint32Array(4)), (part) => part.toString(16).padStart(8, "0")).join("");
+let progressSequence = 0;
 let videoClickTimer;
 let seekReleaseTimer;
 let avatarRetryTimer;
 const view = {
   recordings: [], selected: new Set(), favoritePending: new Set(), filter: "all", current: null,
-  info: null, media: null, start: 0, seeking: false, loading: false,
+  info: null, media: null, start: 0, position: 0, seeking: false, loading: false,
   playing: false, requestedPlay: false, retryCount: 0, streamVersion: 0,
   leaving: false, lastProgressSave: 0, lastLocalSave: 0,
   chat: [], chatName: null, chatVisible: false, chatIndex: -1, chatEmotes: new Map(),
@@ -26,25 +32,37 @@ async function api(path, options = {}) {
   const response = await fetch(path, options);
   if (!response.ok) {
     const message = (await response.text()).trim();
-    throw new Error(message || `Request failed (${response.status})`);
+    const error = new Error(message || `Request failed (${response.status})`);
+    error.status = response.status;
+    throw error;
   }
   return response.json();
 }
 
 function notify(message) { el.notice.textContent = message || ""; }
 
-function readLocalState() {
+function readLocalState(key = localStateKey) {
   try {
-    return JSON.parse(localStorage.getItem(localStateKey));
+    return JSON.parse(localStorage.getItem(key));
   } catch {
     return null;
   }
 }
 
-function saveLocalState(force = false, seconds = view.start + (view.media?.currentTime || 0)) {
+function saveLocalState(force = false, seconds = currentPosition()) {
   if (!force && Date.now() - view.lastLocalSave < 1000) return;
   view.lastLocalSave = Date.now();
   try {
+    if (view.current && view.info && Number.isFinite(seconds)) {
+      const file = view.recordings.find((item) => item.name === view.current);
+      const state = progressSaves.get(view.current);
+      localPositions[view.current] = {
+        seconds, revision: state?.revision ?? file?.progress_stamp?.revision ?? 0,
+        client: progressClient, sequence: state?.sequence ?? 0,
+        dirty: Boolean(state?.pending) || Math.abs((file?.progress ?? 0) - seconds) >= 0.5
+      };
+    }
+    localStorage.setItem(localPositionsKey, JSON.stringify(localPositions));
     localStorage.setItem(localStateKey, JSON.stringify({
       name: view.current,
       position: Number.isFinite(seconds) ? seconds : 0,
@@ -282,6 +300,8 @@ async function deleteRecording(name) {
   }
   try {
     await api(`/api/recordings/${encodeURIComponent(name)}`, { method: "DELETE" });
+    delete localPositions[name];
+    saveLocalState(true);
     view.selected.delete(name);
     if (wasCurrent) {
       view.start = 0;
@@ -365,21 +385,46 @@ function streamURL(start) {
   return `/api/recordings/${encodeURIComponent(view.current)}/stream?start=${start.toFixed(3)}`;
 }
 
-function saveProgress(force = false, seconds = view.start + (view.media?.currentTime || 0)) {
+function saveProgress(force = false, seconds = currentPosition()) {
   if (!view.current || !view.info || !view.media) return;
   const file = view.recordings.find((item) => item.name === view.current);
-  if (!file || file.watched || !Number.isFinite(seconds)) return;
+  if (!file || !Number.isFinite(seconds)) return;
   const position = Math.max(0, Math.min(seconds, view.info.duration));
   if (!force && (position < 1 || Date.now() - view.lastProgressSave < 10_000)) return;
-  if (Math.abs((file.progress || 0) - position) < 0.5) return;
-  file.progress = position;
+  const state = progressSaves.get(file.name);
+  if (!state || state.conflict) return;
+  const pending = state.pending;
+  if (Math.abs((pending?.position ?? file.progress ?? 0) - position) < 0.5) return;
   view.lastProgressSave = Date.now();
+  const save = { position, sequence: ++progressSequence };
+  state.sequence = save.sequence;
+  state.pending = save;
+  // Dispatch now so pagehide cannot strand this save behind an earlier response.
+  // The server rejects older sequences and writes based on stale device revisions.
   api("/api/progress", {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name: file.name, seconds: position }),
+    body: JSON.stringify({ name: file.name, seconds: position,
+      stamp: {revision: state.revision, client: progressClient, sequence: save.sequence} }),
     keepalive: true
-  }).catch((error) => notify(`Could not save progress: ${error.message}`));
+  }).then((result) => {
+    if (progressSaves.get(file.name) !== state || result.stamp.revision < state.revision) return;
+    state.revision = result.stamp.revision;
+    const current = view.recordings.find((item) => item.name === file.name);
+    if (current) { current.progress = result.seconds; current.progress_stamp = result.stamp; }
+    const backup = localPositions[file.name];
+    if (backup?.client === progressClient && backup.sequence <= save.sequence && backup.seconds === result.seconds) {
+      backup.revision = result.stamp.revision;
+      backup.dirty = false;
+      try { localStorage.setItem(localPositionsKey, JSON.stringify(localPositions)); } catch {}
+    }
+  }).catch((error) => {
+    if (progressSaves.get(file.name) !== state || state.sequence !== save.sequence) return;
+    if (error.status === 409) state.conflict = true;
+    notify(`Could not save progress: ${error.message}`);
+  }).finally(() => {
+    if (state.pending === save) state.pending = null;
+  });
 }
 
 async function playAt(start, shouldPlay = true, savePosition = true, retry = false) {
@@ -388,6 +433,7 @@ async function playAt(start, shouldPlay = true, savePosition = true, retry = fal
   const version = ++view.streamVersion;
   if (!retry) view.retryCount = 0;
   view.start = Math.max(0, Math.min(start, Math.max(0, view.info.duration - 0.5)));
+  view.position = view.start;
   view.playing = shouldPlay;
   view.requestedPlay = shouldPlay;
   view.loading = true;
@@ -416,19 +462,23 @@ async function playAt(start, shouldPlay = true, savePosition = true, retry = fal
 }
 
 function recoverMediaError(media) {
-  if (media !== view.media || !media.error || !view.info) return;
-  const position = Math.min(view.info.duration - 0.5, view.start + (media.currentTime || 0));
-  if (view.requestedPlay && view.retryCount === 0 && position + 2 < view.info.duration) {
+  if (media !== view.media || !view.info) return;
+  const position = currentPosition();
+  saveLocalState(true, position);
+  saveProgress(true, position);
+  if (view.requestedPlay && view.retryCount === 0 && position < view.info.duration - 0.5) {
     view.retryCount = 1;
-    playAt(position + 2, true, false, true);
+    playAt(position, true, false, true);
     return;
   }
-  saveProgress(true, position);
+  view.streamVersion++;
+  view.loading = true;
   view.start = position;
   view.playing = false;
   view.requestedPlay = false;
   media.removeAttribute("src");
   media.load();
+  view.loading = false;
   updateTimeline();
   saveLocalState(true, position);
   el.play.textContent = "▶";
@@ -443,12 +493,14 @@ async function openRecording(name, options = {}) {
     return;
   }
   const { channel, date } = recordingParts(name);
+  saveLocalState(true);
   saveProgress(true);
   stopMedia();
   resetChat();
   view.current = name;
   view.info = null;
   view.start = 0;
+  view.position = 0;
   view.seeking = false;
   clearTimeout(seekReleaseTimer);
   view.playing = options.shouldPlay ?? true;
@@ -485,8 +537,13 @@ async function openRecording(name, options = {}) {
     renderBookmarks();
     notify("");
     const file = view.recordings.find((item) => item.name === name);
-    const saved = file?.watched ? 0 : (options.start ?? file?.progress ?? 0);
-    await playAt(saved > 0 && saved < info.duration - 1 ? saved : 0, view.playing, false);
+    const stamp = file?.progress_stamp || { revision: 0 };
+    progressSaves.set(name, {revision: stamp.revision, sequence: 0, pending: null, conflict: false});
+    const backup = localPositions[name];
+    const recoverBackup = backup?.dirty === true && Number.isFinite(backup.seconds) && backup.seconds >= 0 &&
+      (backup.revision === stamp.revision || (backup.client === stamp.client && backup.sequence >= stamp.sequence));
+    const saved = options.start ?? (recoverBackup ? backup.seconds : file?.progress ?? 0);
+    await playAt(Number.isFinite(saved) && saved >= 0 ? saved : (file?.progress || 0), view.playing, false);
   } catch (error) {
     if (view.current === name) {
       notify(`Cannot open recording: ${error.message}`);
@@ -496,14 +553,20 @@ async function openRecording(name, options = {}) {
 
 function updateTimeline() {
   if (!view.info) return;
-  const current = Math.min(view.info.duration, view.start + (view.media?.currentTime || 0));
+  const current = currentPosition();
   if (!view.seeking) el.seek.value = String(Math.floor(current));
   el.elapsed.textContent = formatTime(current);
   syncChat(current);
 }
 
 function currentPosition() {
-  return view.start + (view.media?.currentTime || 0);
+  // The decoder's clock can reset on failure or unloading. Only an explicit
+  // seek (playAt) may move our checkpoint backwards.
+  const elapsed = view.media?.currentTime;
+  if (!view.loading && Number.isFinite(elapsed) && elapsed >= 0 && view.info) {
+    view.position = Math.min(view.info.duration, Math.max(view.position, view.start + elapsed));
+  }
+  return view.position;
 }
 
 function seekTo(seconds) {
@@ -720,26 +783,29 @@ for (const media of [el.video, el.audio]) {
   media.addEventListener("ended", async () => {
     if (media === view.media && media.ended) {
       const name = view.current;
-      const reachedEnd = view.start + media.currentTime >= view.info.duration - 10;
+      const reachedEnd = currentPosition() >= view.info.duration - 2;
+      if (!reachedEnd) {
+        recoverMediaError(media);
+        return;
+      }
       const visible = visibleRecordings();
       const index = visible.findIndex((item) => item.name === name);
       const nextName = index >= 0 ? visible.slice(index + 1).find((item) => !item.watched)?.name : null;
       view.playing = false;
       view.requestedPlay = false;
-      saveLocalState(true, 0);
+      saveLocalState(true);
+      saveProgress(true);
       updateTimeline();
       renderList();
       const file = view.recordings.find((item) => item.name === name);
       if (file && !file.watched && reachedEnd) {
         await setWatched([name], true);
-      } else {
-        saveProgress(true);
       }
       if (reachedEnd && nextName && view.current === name && !view.playing) await openRecording(nextName);
     }
   });
   media.addEventListener("error", () => {
-    if (!view.loading) recoverMediaError(media);
+    if (!view.loading && media.error) recoverMediaError(media);
   });
 }
 
@@ -779,18 +845,23 @@ el["player-favorite"].addEventListener("click", () => {
 function togglePlayback() {
   const media = view.media;
   if (!media) return;
-  view.playing = media.paused;
-  view.requestedPlay = media.paused;
+  const position = currentPosition();
+  const resume = media.paused || media.ended || media.error || !media.getAttribute("src");
+  view.playing = Boolean(resume);
+  view.requestedPlay = Boolean(resume);
   saveLocalState(true);
-  if (media.paused && !media.getAttribute("src")) {
-    playAt(Math.min(view.start + 2, view.info.duration - 0.5));
-  } else if (media.paused) media.play().catch((error) => {
-    view.playing = false;
-    view.requestedPlay = false;
-    saveLocalState(true);
-    notify(error.message);
-  });
-  else media.pause();
+  if (resume && (media.ended || media.error || !media.getAttribute("src") || position > view.start + (media.currentTime || 0) + 0.5)) {
+    playAt(position);
+  } else if (resume) {
+    const version = view.streamVersion;
+    media.play().catch((error) => {
+      if (version !== view.streamVersion || error.name === "AbortError") return;
+      view.playing = false;
+      view.requestedPlay = false;
+      saveLocalState(true);
+      notify(error.message);
+    });
+  } else media.pause();
 }
 
 async function toggleFullscreen() {
@@ -887,8 +958,7 @@ async function initialize() {
   }
   await refresh();
   if (saved && typeof saved.name === "string" && view.recordings.some((file) => file.name === saved.name)) {
-    const position = Number.isFinite(saved.position) && saved.position >= 0 ? saved.position : undefined;
-    await openRecording(saved.name, { start: position, shouldPlay: saved.playing === true });
+    await openRecording(saved.name, { shouldPlay: saved.playing === true });
   }
 }
 

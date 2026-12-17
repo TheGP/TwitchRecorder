@@ -55,7 +55,7 @@ func TestBookmarksPersistAcrossPlaybackAndWatchedUpdates(t *testing.T) {
 	if len(items) != 2 || items[0].Seconds != 5 || items[1].Label != "Great song 🎵" || len(items[1].ID) != 32 {
 		t.Fatalf("unexpected bookmarks: %+v", items)
 	}
-	if err := a.store.setProgress(name, 30); err != nil {
+	if _, err := a.store.setProgress(name, 30, progressStamp{Client: "test", Sequence: 1}); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.store.setFavorite(name, true); err != nil {

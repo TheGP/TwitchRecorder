@@ -8,16 +8,23 @@ const { parseHTML } = require("linkedom");
 const web = (name) => fs.readFileSync(path.join(__dirname, "web", name), "utf8");
 const tick = () => new Promise(setImmediate);
 
-async function player() {
+async function player(options = {}) {
   const { document, Element, Event } = parseHTML(web("index.html"));
-  const recording = { name: "testdj-2026-11-16.ts", size: 1000, modified: "2026-11-16", has_chat: true, bookmarks: [] };
+  const recording = { name: "testdj-2026-11-16.ts", size: 1000, modified: "2026-11-16", has_chat: true, bookmarks: [], ...options.recording };
   const requests = [];
+  const storage = options.storage || new Map();
+  const windowEvents = new Map();
   for (const media of document.querySelectorAll("audio, video")) {
     media.currentTime = 0;
     media.paused = true;
     media.pause = () => { media.paused = true; };
-    media.load = () => { media.currentTime = 0; };
-    media.play = async () => { media.paused = false; media.dispatchEvent(new Event("playing")); };
+    media.load = () => { media.currentTime = 0; media.ended = false; media.error = null; };
+    media.play = async () => {
+      if (media.ended) media.currentTime = 0;
+      media.ended = false;
+      media.paused = false;
+      media.dispatchEvent(new Event("playing"));
+    };
     Object.defineProperty(media, "src", { get: () => media.getAttribute("src"), set: (value) => media.setAttribute("src", value) });
   }
   const fetch = async (url, options = {}) => {
@@ -25,6 +32,12 @@ async function player() {
     let value = {};
     if (url === "/api/recordings") value = { folder: "/test", recordings: [structuredClone(recording)] };
     else if (url.endsWith("/info")) value = { kind: "audio", duration: 120 };
+    else if (url === "/api/progress") {
+      const update = JSON.parse(options.body);
+      recording.progress = update.seconds;
+      recording.progress_stamp = {...update.stamp, revision: (recording.progress_stamp?.revision || 0) + 1};
+      value = {seconds: update.seconds, stamp: recording.progress_stamp};
+    }
     else if (url.includes("/bookmarks")) {
       if (options.method === "POST") recording.bookmarks.push({ ...JSON.parse(options.body), id: "saved-bookmark" });
       if (options.method === "DELETE") recording.bookmarks = [];
@@ -33,17 +46,185 @@ async function player() {
     return { ok: true, json: async () => value, text: async () => JSON.stringify(value) };
   };
   const context = vm.createContext({
-    document, Element, Event, console, URL, AbortController, setTimeout, clearTimeout,
-    setInterval: () => 0, window: { addEventListener() {} }, Image: class {},
-    localStorage: { getItem: () => null, setItem() {} }, fetch
+    document, Element, Event, console, URL, AbortController, setTimeout, clearTimeout, crypto: require("node:crypto").webcrypto,
+    setInterval: () => 0, window: { addEventListener: (event, handler) => windowEvents.set(event, handler) }, Image: class {},
+    localStorage: { getItem: (key) => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) }, fetch
   });
   vm.runInContext(web("chat-emotes.js"), context);
   vm.runInContext(web("app.js"), context);
   await tick();
   const run = (code) => vm.runInContext(code, context);
-  await run(`openRecording(${JSON.stringify(recording.name)}, { shouldPlay: false, start: 10 })`);
-  return { document, run, requests, context, recording, Event };
+  if (!options.initializeOnly) await run(`openRecording(${JSON.stringify(recording.name)}, { shouldPlay: false, start: 10 })`);
+  return { document, run, requests, context, recording, Event, storage, windowEvents };
 }
+
+test("an early end resumes the interrupted stream without clearing its position", async () => {
+  const { run, storage } = await player();
+  run(`view.playing = true; view.requestedPlay = true;
+    view.media.currentTime = 45; view.media.dispatchEvent(new Event('timeupdate'));
+    view.media.paused = true; view.media.ended = true;
+    view.media.dispatchEvent(new Event('ended'));`);
+  await tick();
+  assert.equal(run("currentPosition()"), 55);
+  assert.match(run("view.media.src"), /start=55\.000$/);
+  assert.equal(JSON.parse(storage.get("twitch-listener-player-v1")).position, 55);
+  assert.equal(run("view.recordings[0].watched"), undefined);
+});
+
+test("decoder clock resets and failed retries retain the last listening position", async () => {
+  const { run, requests, storage } = await player();
+  run(`view.playing = true; view.requestedPlay = true;
+    view.media.currentTime = 45; view.media.dispatchEvent(new Event('timeupdate'));
+    view.media.currentTime = 0; view.media.dispatchEvent(new Event('timeupdate'));
+    view.media.error = {code: 2}; view.media.dispatchEvent(new Event('error'));`);
+  await tick();
+  assert.match(run("view.media.src"), /start=55\.000$/);
+  run(`view.media.error = {code: 2}; view.media.dispatchEvent(new Event('error'));
+    view.media.paused = true; view.media.dispatchEvent(new Event('pause'));`);
+  assert.equal(run("view.media.getAttribute('src')"), null);
+  run("togglePlayback()");
+  await tick();
+  assert.equal(run("currentPosition()"), 55);
+  assert.match(run("view.media.src"), /start=55\.000$/);
+  assert.equal(JSON.parse(storage.get("twitch-listener-player-v1")).position, 55);
+  assert.ok(requests.filter((r) => r.url === "/api/progress").every((r) => JSON.parse(r.body).seconds >= 55));
+});
+
+test("Play on an ended stream reloads at its checkpoint instead of replaying from zero", async () => {
+  const { run } = await player();
+  run(`view.media.currentTime = 45; view.media.dispatchEvent(new Event('timeupdate'));
+    view.media.paused = true; view.media.ended = true; togglePlayback();`);
+  await tick();
+  assert.equal(run("currentPosition()"), 55);
+  assert.match(run("view.media.src"), /start=55\.000$/);
+});
+
+test("backgrounding and closing the page save the checkpoint after the media clock resets", async () => {
+  const { run, document, Event, windowEvents, requests, storage } = await player();
+  run(`view.media.currentTime = 45; view.media.dispatchEvent(new Event('timeupdate'));
+    view.media.currentTime = 0;`);
+  document.hidden = true;
+  document.dispatchEvent(new Event("visibilitychange"));
+  windowEvents.get("pagehide")();
+  await tick();
+  assert.equal(JSON.parse(storage.get("twitch-listener-player-v1")).position, 55);
+  assert.ok(requests.filter((r) => r.url === "/api/progress").every((r) => JSON.parse(r.body).seconds === 55));
+});
+
+test("reopening watched recordings and positions near the end never selects zero", async () => {
+  const { run, recording } = await player({ recording: { watched: true, progress: 119.8 }, initializeOnly: true });
+  await run(`openRecording(${JSON.stringify(recording.name)}, {shouldPlay: false})`);
+  assert.equal(run("view.start"), 119.5);
+  assert.match(run("view.media.src"), /start=119\.500$/);
+});
+
+test("a zero left by the old player cannot override positive server progress on reload", async () => {
+  const name = "testdj-2026-11-16.ts";
+  const storage = new Map([["twitch-listener-player-v1", JSON.stringify({name, position: 0})]]);
+  const { run } = await player({ storage, recording: {progress: 55}, initializeOnly: true });
+  await tick();
+  assert.equal(run("view.start"), 55);
+});
+
+test("close dispatches immediately and older responses cannot overwrite the latest progress", async () => {
+  const { run, context, windowEvents } = await player();
+  const writes = [];
+  const replies = [];
+  context.fetch = async (url, options) => {
+    assert.equal(url, "/api/progress");
+    const update = JSON.parse(options.body);
+    writes.push(update.seconds);
+    await new Promise((resolve) => replies.push(resolve));
+    return {ok: true, json: async () => ({seconds: update.seconds, stamp: {...update.stamp, revision: update.stamp.sequence}})};
+  };
+  run("view.media.currentTime = 45; saveProgress(true)");
+  run("view.media.currentTime = 65");
+  windowEvents.get("pagehide")();
+  assert.deepEqual(writes, [55, 75]);
+  replies[1]();
+  await tick();
+  replies[0]();
+  await tick();
+  assert.equal(run("view.recordings[0].progress"), 75);
+  run("seekTo(0)");
+  assert.deepEqual(writes, [55, 75, 0]);
+  replies[2]();
+  await tick();
+  assert.equal(run("currentPosition()"), 0);
+  assert.equal(run("view.recordings[0].progress"), 0);
+});
+
+test("stale local backups and the old open-player position cannot override newer server progress", async () => {
+  const name = "testdj-2026-11-16.ts";
+  for (const backup of [20, {seconds: 20, revision: 1, client: "old", sequence: 3, dirty: true},
+    {seconds: 20, revision: 5, client: "other", sequence: 3, dirty: false}]) {
+    const storage = new Map([
+      ["twitch-listener-positions-v1", JSON.stringify({[name]: backup})],
+      ["twitch-listener-player-v1", JSON.stringify({name, position: 20})]
+    ]);
+    const {run, recording} = await player({storage, initializeOnly: true,
+      recording: {progress: 90, progress_stamp: {revision: 5, client: "other", sequence: 4}}});
+    await tick();
+    assert.equal(run("currentPosition()"), 90);
+    run("saveProgress(true)");
+    await tick();
+    assert.equal(recording.progress, 90);
+  }
+});
+
+test("unsaved local positions recover only against their base version or their own earlier save", async () => {
+  const name = "testdj-2026-11-16.ts";
+  for (const stamp of [{revision: 1, client: "other", sequence: 1}, {revision: 2, client: "old", sequence: 2}]) {
+    const storage = new Map([["twitch-listener-positions-v1", JSON.stringify({[name]: {
+      seconds: 75, revision: 1, client: "old", sequence: 3, dirty: true
+    }})]]);
+    const {run} = await player({storage, initializeOnly: true, recording: {progress: 55, progress_stamp: stamp}});
+    await run(`openRecording(${JSON.stringify(name)}, {shouldPlay: false})`);
+    assert.equal(run("currentPosition()"), 75);
+  }
+});
+
+test("a stale-device conflict prevents subsequent automatic saves from that tab", async () => {
+  const {run, context} = await player();
+  let attempts = 0;
+  context.fetch = async () => { attempts++; return {ok: false, status: 409, text: async () => "newer progress saved; reload"}; };
+  run("view.media.currentTime = 45; saveProgress(true)");
+  await tick();
+  run("view.media.currentTime = 65; saveProgress(true)");
+  assert.equal(attempts, 1);
+  assert.equal(run("progressSaves.get(view.current).conflict"), true);
+});
+
+test("completion keeps the final position locally, including on browser reload", async () => {
+  const { run, storage, recording } = await player();
+  run(`view.media.currentTime = 110; view.media.paused = true; view.media.ended = true;
+    view.media.dispatchEvent(new Event('ended'));`);
+  await tick();
+  assert.equal(JSON.parse(storage.get("twitch-listener-player-v1")).position, 120);
+  const reloaded = await player({ storage, recording, initializeOnly: true });
+  await tick();
+  assert.equal(reloaded.run("view.start"), 119.5);
+});
+
+test("failed progress writes are retried and local progress survives reopening a different recording", async () => {
+  const { run, context, storage, recording } = await player();
+  let attempts = 0;
+  const fetch = context.fetch;
+  context.fetch = async (url, options) => {
+    if (url === "/api/progress") { attempts++; throw new Error("offline"); }
+    return fetch(url, options);
+  };
+  run(`view.media.currentTime = 45; saveLocalState(true); saveProgress(true);`);
+  await tick();
+  run("saveProgress(true)");
+  await tick();
+  assert.equal(attempts, 2);
+  await run(`openRecording('otherdj-2026-11-16.ts', {shouldPlay: false})`);
+  const reloaded = await player({ storage, initializeOnly: true });
+  await tick();
+  await reloaded.run(`openRecording(${JSON.stringify(recording.name)}, {shouldPlay: false})`);
+  assert.equal(reloaded.run("view.start"), 55);
+});
 
 test("30-second buttons clamp to the recording and preserve paused/playing state", async () => {
   const { document, run } = await player();
