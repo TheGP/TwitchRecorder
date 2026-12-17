@@ -241,6 +241,7 @@ async function refresh() {
     updateChatButton();
     renderBookmarks();
     notify(result.live_unavailable ? "Live recordings unavailable. Check the recorder connection." : "");
+    return result;
   } catch (error) {
     notify(`Library unavailable: ${error.message}`);
   }
@@ -466,6 +467,10 @@ async function playAt(start, shouldPlay = true, savePosition = true, retry = fal
 
 function recoverMediaError(media) {
   if (media !== view.media || !view.info) return;
+  if (view.info.live) {
+    handleLiveInterruption(media);
+    return;
+  }
   const position = currentPosition();
   saveLocalState(true, position);
   saveProgress(true, position);
@@ -488,6 +493,35 @@ function recoverMediaError(media) {
   el.play.setAttribute("aria-label", "Play");
   renderList();
   notify("Playback failed. Press play to retry, or select another recording.");
+}
+
+async function handleLiveInterruption(media) {
+  if (!media.getAttribute("src")) return;
+  const name = view.current;
+  const version = ++view.streamVersion;
+  const library = await refresh();
+  if (version !== view.streamVersion) return;
+
+  const file = library?.recordings.find((item) => item.name === name);
+  if (file?.live && view.retryCount === 0) {
+    view.retryCount = 1;
+    await playAt(0, true, false, true);
+    return;
+  }
+
+  view.loading = false;
+  view.playing = false;
+  view.requestedPlay = false;
+  media.removeAttribute("src");
+  media.load();
+  saveLocalState(true);
+  el.play.textContent = "▶";
+  el.play.setAttribute("aria-label", "Play");
+  renderList();
+  if (file?.live) notify("Live audio interrupted. Press Play to reconnect.");
+  else if (file) notify("Recording is ready. Press Play to listen.");
+  else if (library && !library.live_unavailable) notify("Live audio ended.");
+  else notify("Live audio unavailable. Press Play to retry.");
 }
 
 async function openRecording(name, options = {}) {
@@ -798,12 +832,7 @@ for (const media of [el.video, el.audio]) {
     if (media === view.media && media.ended) {
       const name = view.current;
       if (view.info.live) {
-        view.playing = false;
-        view.requestedPlay = false;
-        el.play.textContent = "▶";
-        el.play.setAttribute("aria-label", "Play");
-        await refresh();
-        if (view.current === name && view.info?.live && media.ended) notify("Live audio ended.");
+        await handleLiveInterruption(media);
         return;
       }
       const reachedEnd = currentPosition() >= view.info.duration - 2;
@@ -866,23 +895,37 @@ el["player-favorite"].addEventListener("click", () => {
   const file = view.recordings.find((item) => item.name === view.current);
   if (file) setFavorite(file.name, !file.favorite);
 });
+async function resumeLivePlayback() {
+  const name = view.current;
+  let file = view.recordings.find((item) => item.name === name);
+  if (!file) {
+    const version = view.streamVersion;
+    const library = await refresh();
+    if (version !== view.streamVersion) return;
+    file = library?.recordings.find((item) => item.name === name);
+    if (!file) {
+      notify(library && !library.live_unavailable ? "Live audio ended." : "Live audio unavailable. Press Play to retry.");
+      return;
+    }
+  }
+  return file.live ? playAt(0) : openRecording(file.name);
+}
+
 function togglePlayback() {
   const media = view.media;
   if (!media) return;
   const position = currentPosition();
   const resume = media.paused || media.ended || media.error || !media.getAttribute("src");
+  if (resume && view.info.live) return resumeLivePlayback();
   view.playing = Boolean(resume);
   view.requestedPlay = Boolean(resume);
   saveLocalState(true);
   if (view.info.live) {
-    if (resume) playAt(0);
-    else {
-      view.streamVersion++;
-      view.loading = false;
-      media.pause();
-      media.removeAttribute("src");
-      media.load();
-    }
+    view.streamVersion++;
+    view.loading = false;
+    media.pause();
+    media.removeAttribute("src");
+    media.load();
     return;
   }
   if (resume && (media.ended || media.error || !media.getAttribute("src") || position > view.start + (media.currentTime || 0) + 0.5)) {

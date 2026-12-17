@@ -27,20 +27,20 @@ async function player(options = {}) {
     };
     Object.defineProperty(media, "src", { get: () => media.getAttribute("src"), set: (value) => media.setAttribute("src", value) });
   }
-  const fetch = async (url, options = {}) => {
-    requests.push({ url, ...options });
+  const fetch = async (url, request = {}) => {
+    requests.push({ url, ...request });
     let value = {};
-    if (url === "/api/recordings") value = { folder: "/test", recordings: [structuredClone(recording)] };
+    if (url === "/api/recordings") value = { folder: "/test", recordings: [structuredClone(recording)], ...options.library?.() };
     else if (url.endsWith("/info")) value = { kind: "audio", duration: 120 };
     else if (url === "/api/progress") {
-      const update = JSON.parse(options.body);
+      const update = JSON.parse(request.body);
       recording.progress = update.seconds;
       recording.progress_stamp = {...update.stamp, revision: (recording.progress_stamp?.revision || 0) + 1};
       value = {seconds: update.seconds, stamp: recording.progress_stamp};
     }
     else if (url.includes("/bookmarks")) {
-      if (options.method === "POST") recording.bookmarks.push({ ...JSON.parse(options.body), id: "saved-bookmark" });
-      if (options.method === "DELETE") recording.bookmarks = [];
+      if (request.method === "POST") recording.bookmarks.push({ ...JSON.parse(request.body), id: "saved-bookmark" });
+      if (request.method === "DELETE") recording.bookmarks = [];
       value = { bookmarks: structuredClone(recording.bookmarks) };
     }
     return { ok: true, json: async () => value, text: async () => JSON.stringify(value) };
@@ -390,7 +390,53 @@ test("a live recording plays in the usual player without writing archive progres
 
   recording.live = false;
   await run("refresh()");
-  await run(`openRecording(${JSON.stringify(recording.name)})`);
+  run("view.media.paused = true;");
+  await run("togglePlayback()");
   assert.match(run("view.media.src"), /^\/api\/recordings\/.+\/stream\?start=0\.000$/);
   assert.equal(document.getElementById("seek").disabled, false);
+});
+
+test("a live interruption reconnects once and checks recorder availability before reporting an end", async () => {
+  let library = {};
+  const { document, run, recording } = await player({
+    recording: { live: true }, initializeOnly: true, library: () => library
+  });
+  await run(`openRecording(${JSON.stringify(recording.name)})`);
+  const end = () => run("view.media.paused = true; view.media.ended = true; view.media.dispatchEvent(new Event('ended'))");
+  end();
+  await tick();
+  assert.equal(run("view.retryCount"), 1);
+  assert.ok(run("view.media.src").startsWith("/api/live/"));
+  end();
+  await tick();
+  assert.match(document.getElementById("notice").textContent, /interrupted/);
+
+  run("togglePlayback()");
+  library = { recordings: [], live_unavailable: true };
+  end();
+  await tick();
+  assert.match(document.getElementById("notice").textContent, /unavailable/);
+
+  library = {};
+  await run("togglePlayback()");
+  library = { recordings: [] };
+  end();
+  await tick();
+  assert.equal(document.getElementById("notice").textContent, "Live audio ended.");
+});
+
+test("Play can find an archive that arrived after the live feed ended", async () => {
+  let library = {};
+  const { run, recording } = await player({
+    recording: { live: true }, initializeOnly: true, library: () => library
+  });
+  await run(`openRecording(${JSON.stringify(recording.name)})`);
+  library = { recordings: [] };
+  run("view.media.paused = true; view.media.ended = true; view.media.dispatchEvent(new Event('ended'))");
+  await tick();
+  assert.equal(run("view.media.getAttribute('src')"), null);
+  recording.live = false;
+  library = {};
+  await run("togglePlayback()");
+  assert.match(run("view.media.src"), /^\/api\/recordings\/.+\/stream\?start=0\.000$/);
 });
