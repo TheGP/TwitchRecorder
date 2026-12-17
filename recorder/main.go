@@ -41,6 +41,8 @@ type config struct {
 	outputDir     string
 	pollInterval  time.Duration
 	streamlink    string
+	livePort      string
+	live          *liveRecordings
 }
 
 func main() {
@@ -110,6 +112,11 @@ func run() error {
 	}
 	log.Printf("Monitoring %d channels every %s; recordings go to %s", len(config.channels), config.pollInterval, config.outputDir)
 	recordings := newRecordingState()
+	if config.livePort != "" {
+		live, stopLive := serveLiveRecordings(config.livePort)
+		defer stopLive()
+		config.live = live
+	}
 	var monitors sync.WaitGroup
 	monitors.Add(1)
 	go func() {
@@ -196,9 +203,15 @@ func monitorChannel(ctx context.Context, client *http.Client, clientID string, c
 					chatResult <- chatCaptureResult{count: count, err: err}
 				}()
 				args := []string{"--output", recording.part, "https://www.twitch.tv/" + channel.login, channel.quality}
-				if err := runRecordingCommand(ctx, config.streamlink, args, func() (uint64, error) {
+				stopLive := func() {}
+				if config.live != nil {
+					stopLive = config.live.add(recording, recordingStarted)
+				}
+				err := runRecordingCommand(ctx, config.streamlink, args, func() (uint64, error) {
 					return diskFreeBytes(config.outputDir)
-				}, recordingDiskCheckInterval); err != nil && ctx.Err() == nil {
+				}, recordingDiskCheckInterval)
+				stopLive()
+				if err != nil && ctx.Err() == nil {
 					log.Printf("Streamlink exited for %s: %v", channel.login, err)
 				}
 				stopChat()
@@ -274,6 +287,13 @@ func readConfig() (config, error) {
 			return config, errors.New("POLL_SECONDS must be an integer of at least 10")
 		}
 		config.pollInterval = time.Duration(seconds) * time.Second
+	}
+	if value := strings.TrimSpace(os.Getenv("LIVE_LISTEN_PORT")); value != "" {
+		port, err := strconv.Atoi(value)
+		if err != nil || port < 1 || port > 65535 {
+			return config, errors.New("LIVE_LISTEN_PORT must be a port number from 1 to 65535")
+		}
+		config.livePort = strconv.Itoa(port)
 	}
 	streamlink, err := exec.LookPath("streamlink")
 	if err != nil {

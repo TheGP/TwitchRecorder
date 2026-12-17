@@ -53,7 +53,7 @@ function saveLocalState(force = false, seconds = currentPosition()) {
   if (!force && Date.now() - view.lastLocalSave < 1000) return;
   view.lastLocalSave = Date.now();
   try {
-    if (view.current && view.info && Number.isFinite(seconds)) {
+    if (view.current && view.info && !view.info.live && Number.isFinite(seconds)) {
       const file = view.recordings.find((item) => item.name === view.current);
       const state = progressSaves.get(view.current);
       localPositions[view.current] = {
@@ -136,11 +136,12 @@ function renderList() {
     row.className = "recording-row" + (view.current === file.name ? " active" : "") + (file.watched ? " watched" : "");
     row.setAttribute("role", "button");
     row.setAttribute("tabindex", "0");
-    row.setAttribute("aria-label", `${isPlaying ? "Pause" : "Play"} ${file.name}, ${file.watched ? "watched" : "unwatched"}`);
+    row.setAttribute("aria-label", `${isPlaying ? "Pause" : "Play"} ${file.name}, ${file.live ? "live" : file.watched ? "watched" : "unwatched"}`);
     const checkbox = document.createElement("input");
     checkbox.type = "checkbox";
     checkbox.className = "row-check";
     checkbox.checked = view.selected.has(file.name);
+    checkbox.disabled = Boolean(file.live);
     checkbox.setAttribute("aria-label", `Select ${file.name}`);
     checkbox.addEventListener("click", (event) => event.stopPropagation());
     checkbox.addEventListener("change", () => {
@@ -160,14 +161,15 @@ function renderList() {
     title.title = file.name;
     const meta = document.createElement("div");
     meta.className = "row-meta";
-    meta.textContent = `${file.name} · ${formatSize(file.size)}${file.has_chat ? " · chat" : ""}`;
+    meta.textContent = file.live ? file.name : `${file.name} · ${formatSize(file.size)}${file.has_chat ? " · chat" : ""}`;
     meta.title = file.name;
     main.append(title, meta);
     const recordingDate = document.createElement("span");
     recordingDate.className = "row-date";
-    recordingDate.textContent = date;
+    recordingDate.textContent = file.live ? "Live" : date;
+    recordingDate.classList.toggle("is-live", Boolean(file.live));
     const dot = document.createElement("span");
-    dot.className = "unwatched-dot" + (file.watched ? " is-invisible" : "");
+    dot.className = "unwatched-dot" + (file.watched || file.live ? " is-invisible" : "");
     dot.title = file.watched ? "" : "Unwatched";
     dot.setAttribute("aria-hidden", "true");
     row.append(dot, checkbox, icon, main, recordingDate);
@@ -178,7 +180,7 @@ function renderList() {
     favoriteButton.title = file.favorite ? "Favorite: protected from deletion. Click to remove star." : "Add favorite and protect from deletion";
     favoriteButton.setAttribute("aria-label", `${file.favorite ? "Remove" : "Add"} favorite ${file.name}`);
     favoriteButton.setAttribute("aria-pressed", String(Boolean(file.favorite)));
-    favoriteButton.disabled = view.favoritePending.has(file.name);
+    favoriteButton.disabled = Boolean(file.live) || view.favoritePending.has(file.name);
     favoriteButton.addEventListener("click", (event) => {
       event.stopPropagation();
       setFavorite(file.name, !file.favorite);
@@ -188,7 +190,7 @@ function renderList() {
     deleteButton.type = "button";
     deleteButton.className = "row-delete";
     deleteButton.title = file.favorite ? "Remove the favorite star before deleting" : `Delete ${file.name}`;
-    deleteButton.disabled = Boolean(file.favorite) || view.favoritePending.has(file.name);
+    deleteButton.disabled = Boolean(file.live || file.favorite) || view.favoritePending.has(file.name);
     deleteButton.setAttribute("aria-label", `Delete ${file.name}`);
     deleteButton.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M10 4h4M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg>';
     deleteButton.addEventListener("click", async (event) => {
@@ -197,7 +199,7 @@ function renderList() {
       try {
         await deleteRecording(file.name);
       } finally {
-        deleteButton.disabled = Boolean(file.favorite) || view.favoritePending.has(file.name);
+        deleteButton.disabled = Boolean(file.live || file.favorite) || view.favoritePending.has(file.name);
       }
     });
     row.append(deleteButton);
@@ -214,12 +216,12 @@ function renderList() {
 }
 
 function renderSelection() {
-  const visible = visibleRecordings();
+  const visible = visibleRecordings().filter((file) => !file.live);
   const chosen = visible.filter((file) => view.selected.has(file.name)).length;
   el["selection-count"].textContent = `${view.selected.size} selected`;
   el["mark-selected"].disabled = view.selected.size === 0;
   el["unmark-selected"].disabled = view.selected.size === 0;
-  el["mark-all"].disabled = view.recordings.length === 0;
+  el["mark-all"].disabled = !view.recordings.some((file) => !file.live);
   el["select-visible"].checked = visible.length > 0 && chosen === visible.length;
   el["select-visible"].indeterminate = chosen > 0 && chosen < visible.length;
 }
@@ -230,7 +232,7 @@ async function refresh() {
     view.recordings = result.recordings;
     el.folder.textContent = result.folder;
     el.folder.title = result.folder;
-    const names = new Set(view.recordings.map((file) => file.name));
+    const names = new Set(view.recordings.filter((file) => !file.live).map((file) => file.name));
     for (const selected of view.selected) if (!names.has(selected)) view.selected.delete(selected);
     renderStats();
     renderList();
@@ -238,7 +240,7 @@ async function refresh() {
     updateFavoriteButton();
     updateChatButton();
     renderBookmarks();
-    notify("");
+    notify(result.live_unavailable ? "Live recordings unavailable. Check the recorder connection." : "");
   } catch (error) {
     notify(`Library unavailable: ${error.message}`);
   }
@@ -382,11 +384,12 @@ function loadAvatar(channel, name, attempt = 0) {
 }
 
 function streamURL(start) {
+  if (view.info.live) return `/api/live/${encodeURIComponent(view.current)}/stream`;
   return `/api/recordings/${encodeURIComponent(view.current)}/stream?start=${start.toFixed(3)}`;
 }
 
 function saveProgress(force = false, seconds = currentPosition()) {
-  if (!view.current || !view.info || !view.media) return;
+  if (!view.current || !view.info || view.info.live || !view.media) return;
   const file = view.recordings.find((item) => item.name === view.current);
   if (!file || !Number.isFinite(seconds)) return;
   const position = Math.max(0, Math.min(seconds, view.info.duration));
@@ -432,7 +435,7 @@ async function playAt(start, shouldPlay = true, savePosition = true, retry = fal
   const media = view.media;
   const version = ++view.streamVersion;
   if (!retry) view.retryCount = 0;
-  view.start = Math.max(0, Math.min(start, Math.max(0, view.info.duration - 0.5)));
+  view.start = view.info.live ? 0 : Math.max(0, Math.min(start, Math.max(0, view.info.duration - 0.5)));
   view.position = view.start;
   view.playing = shouldPlay;
   view.requestedPlay = shouldPlay;
@@ -488,7 +491,9 @@ function recoverMediaError(media) {
 }
 
 async function openRecording(name, options = {}) {
-  if (view.current === name) {
+  const file = view.recordings.find((item) => item.name === name);
+  const isLive = Boolean(file?.live);
+  if (view.current === name && view.info?.live === isLive) {
     togglePlayback();
     return;
   }
@@ -496,6 +501,7 @@ async function openRecording(name, options = {}) {
   saveLocalState(true);
   saveProgress(true);
   stopMedia();
+  const version = view.streamVersion;
   resetChat();
   view.current = name;
   view.info = null;
@@ -517,8 +523,9 @@ async function openRecording(name, options = {}) {
   renderList();
   updateFavoriteButton();
   try {
-    const info = await api(`/api/recordings/${encodeURIComponent(name)}/info`);
-    if (view.current !== name) return;
+    const info = isLive ? { kind: "audio", duration: Infinity, live: true }
+      : { ...await api(`/api/recordings/${encodeURIComponent(name)}/info`), live: false };
+    if (view.streamVersion !== version) return;
     view.info = info;
     const hasVideo = info.kind === "video";
     view.media = hasVideo ? el.video : el.audio;
@@ -527,16 +534,22 @@ async function openRecording(name, options = {}) {
     el["player-body"].classList.toggle("video-mode", hasVideo);
     el["player-body"].classList.toggle("audio-mode", !hasVideo);
     if (!hasVideo) loadAvatar(channel, name);
-    if (!date) el["player-subtitle"].textContent = `${channel} · ${formatTime(info.duration)}`;
-    el.duration.textContent = formatTime(info.duration);
-    el.seek.max = String(Math.floor(info.duration));
-    for (const id of ["seek", "play", "skip-back", "skip-forward", "player-watched"]) el[id].disabled = false;
+    if (isLive) el["player-subtitle"].textContent = `${name} · Live`;
+    else if (!date) el["player-subtitle"].textContent = `${channel} · ${formatTime(info.duration)}`;
+    el.duration.textContent = isLive ? "Live" : formatTime(info.duration);
+    el.seek.max = isLive ? "0" : String(Math.floor(info.duration));
+    el.play.disabled = false;
+    for (const id of ["seek", "skip-back", "skip-forward", "player-watched"]) el[id].disabled = isLive;
     el.fullscreen.hidden = info.kind !== "video";
     updateWatchedButton();
     updateChatButton();
     renderBookmarks();
     notify("");
-    const file = view.recordings.find((item) => item.name === name);
+    if (isLive) {
+      if (view.playing) await playAt(0);
+      else updateTimeline();
+      return;
+    }
     const stamp = file?.progress_stamp || { revision: 0 };
     progressSaves.set(name, {revision: stamp.revision, sequence: 0, pending: null, conflict: false});
     const backup = localPositions[name];
@@ -545,7 +558,7 @@ async function openRecording(name, options = {}) {
     const saved = options.start ?? (recoverBackup ? backup.seconds : file?.progress ?? 0);
     await playAt(Number.isFinite(saved) && saved >= 0 ? saved : (file?.progress || 0), view.playing, false);
   } catch (error) {
-    if (view.current === name) {
+    if (view.streamVersion === version) {
       notify(`Cannot open recording: ${error.message}`);
     }
   }
@@ -554,7 +567,7 @@ async function openRecording(name, options = {}) {
 function updateTimeline() {
   if (!view.info) return;
   const current = currentPosition();
-  if (!view.seeking) el.seek.value = String(Math.floor(current));
+  if (!view.info.live && !view.seeking) el.seek.value = String(Math.floor(current));
   el.elapsed.textContent = formatTime(current);
   syncChat(current);
 }
@@ -570,7 +583,7 @@ function currentPosition() {
 }
 
 function seekTo(seconds) {
-  if (!view.media || !view.info || !Number.isFinite(seconds)) return;
+  if (!view.media || !view.info || view.info.live || !Number.isFinite(seconds)) return;
   clearTimeout(seekReleaseTimer);
   view.seeking = false;
   playAt(seconds, view.loading ? view.requestedPlay : !view.media.paused);
@@ -578,11 +591,12 @@ function seekTo(seconds) {
 
 function renderBookmarks() {
   const file = view.recordings.find((item) => item.name === view.current);
-  el["bookmarks-panel"].hidden = !file || !view.info;
-  el["add-bookmark"].disabled = !file || !view.info || view.bookmarkPending.has(view.current);
+  const available = Boolean(file && view.info && !view.info.live);
+  el["bookmarks-panel"].hidden = !available;
+  el["add-bookmark"].disabled = !available || view.bookmarkPending.has(view.current);
   el["bookmark-markers"].replaceChildren();
   el["bookmark-list"].replaceChildren();
-  if (!file || !view.info) return;
+  if (!available) return;
   for (const bookmark of file.bookmarks || []) {
     const label = `${formatTime(bookmark.seconds)} · ${bookmark.label}`;
     const marker = document.createElement("button");
@@ -614,7 +628,7 @@ function renderBookmarks() {
 
 async function changeBookmark(removeID = null) {
   const name = view.current;
-  if (!name || !view.info || view.bookmarkPending.has(name)) return;
+  if (!name || !view.info || view.info.live || view.bookmarkPending.has(name)) return;
   const seconds = currentPosition();
   const label = el["bookmark-note"].value.trim();
   view.bookmarkPending.add(name);
@@ -651,12 +665,12 @@ function updateFavoriteButton() {
   button.setAttribute("aria-pressed", String(favorite));
   button.setAttribute("aria-label", favorite ? "Remove favorite" : "Add favorite");
   button.title = favorite ? "Favorite: protected from deletion. Click to remove star." : "Add favorite and protect from deletion";
-  button.disabled = !file || view.favoritePending.has(file.name);
+  button.disabled = !file || Boolean(file.live || view.info?.live) || view.favoritePending.has(file.name);
 }
 
 function updateChatButton() {
   const file = view.recordings.find((item) => item.name === view.current);
-  const available = Boolean(file?.has_chat);
+  const available = Boolean(file?.has_chat && !view.info?.live);
   el["chat-toggle"].disabled = !available;
   el["chat-toggle"].title = available ? "Show synchronized Twitch chat" : "No chat was recorded for this file";
   if (!available && view.chatVisible) resetChat();
@@ -783,6 +797,15 @@ for (const media of [el.video, el.audio]) {
   media.addEventListener("ended", async () => {
     if (media === view.media && media.ended) {
       const name = view.current;
+      if (view.info.live) {
+        view.playing = false;
+        view.requestedPlay = false;
+        el.play.textContent = "▶";
+        el.play.setAttribute("aria-label", "Play");
+        await refresh();
+        if (view.current === name && view.info?.live && media.ended) notify("Live audio ended.");
+        return;
+      }
       const reachedEnd = currentPosition() >= view.info.duration - 2;
       if (!reachedEnd) {
         recoverMediaError(media);
@@ -790,7 +813,7 @@ for (const media of [el.video, el.audio]) {
       }
       const visible = visibleRecordings();
       const index = visible.findIndex((item) => item.name === name);
-      const nextName = index >= 0 ? visible.slice(index + 1).find((item) => !item.watched)?.name : null;
+      const nextName = index >= 0 ? visible.slice(index + 1).find((item) => !item.live && !item.watched)?.name : null;
       view.playing = false;
       view.requestedPlay = false;
       saveLocalState(true);
@@ -825,6 +848,7 @@ document.querySelectorAll(".filter").forEach((button) => {
 });
 el["select-visible"].addEventListener("change", (event) => {
   for (const file of visibleRecordings()) {
+    if (file.live) continue;
     if (event.target.checked) view.selected.add(file.name);
     else view.selected.delete(file.name);
   }
@@ -850,6 +874,17 @@ function togglePlayback() {
   view.playing = Boolean(resume);
   view.requestedPlay = Boolean(resume);
   saveLocalState(true);
+  if (view.info.live) {
+    if (resume) playAt(0);
+    else {
+      view.streamVersion++;
+      view.loading = false;
+      media.pause();
+      media.removeAttribute("src");
+      media.load();
+    }
+    return;
+  }
   if (resume && (media.ended || media.error || !media.getAttribute("src") || position > view.start + (media.currentTime || 0) + 0.5)) {
     playAt(position);
   } else if (resume) {

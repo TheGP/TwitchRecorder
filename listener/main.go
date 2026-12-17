@@ -32,15 +32,17 @@ import (
 var webFiles embed.FS
 
 type config struct {
-	MediaDir        string `json:"media_dir"`
-	ListenAddr      string `json:"listen_addr"`
-	LANListenAddr   string `json:"lan_listen_addr,omitempty"`
-	LANPasswordHash string `json:"lan_password_hash,omitempty"`
-	LANCertFile     string `json:"lan_cert_file,omitempty"`
-	LANKeyFile      string `json:"lan_key_file,omitempty"`
+	LiveRecorderPort int    `json:"live_recorder_port,omitempty"`
+	MediaDir         string `json:"media_dir"`
+	ListenAddr       string `json:"listen_addr"`
+	LANListenAddr    string `json:"lan_listen_addr,omitempty"`
+	LANPasswordHash  string `json:"lan_password_hash,omitempty"`
+	LANCertFile      string `json:"lan_cert_file,omitempty"`
+	LANKeyFile       string `json:"lan_key_file,omitempty"`
 }
 
 type recording struct {
+	Live          bool          `json:"live,omitempty"`
 	Name          string        `json:"name"`
 	Size          int64         `json:"size"`
 	Modified      time.Time     `json:"modified"`
@@ -97,15 +99,16 @@ type watchedStore struct {
 }
 
 type app struct {
-	recordingMu sync.Mutex // Serializes favorite changes with deletion.
-	dir         string
-	ffmpeg      string
-	ffprobe     string
-	store       *watchedStore
-	metaMu      sync.Mutex
-	meta        map[string]cachedInfo
-	avatarMu    sync.Mutex
-	avatars     map[string]avatarInfo
+	liveRecorderPort int
+	recordingMu      sync.Mutex // Serializes favorite changes with deletion.
+	dir              string
+	ffmpeg           string
+	ffprobe          string
+	store            *watchedStore
+	metaMu           sync.Mutex
+	meta             map[string]cachedInfo
+	avatarMu         sync.Mutex
+	avatars          map[string]avatarInfo
 }
 
 func main() {
@@ -140,6 +143,9 @@ func run(configPath string) error {
 	if cfg.MediaDir == "" || cfg.ListenAddr == "" {
 		return errors.New("media_dir and listen_addr are required")
 	}
+	if cfg.LiveRecorderPort < 0 || cfg.LiveRecorderPort > 65535 {
+		return errors.New("live_recorder_port must be a port number from 1 to 65535, or 0 to disable live playback")
+	}
 	addresses, err := listenAddresses(cfg)
 	if err != nil {
 		return err
@@ -164,7 +170,7 @@ func run(configPath string) error {
 	if err != nil {
 		return err
 	}
-	serverApp := &app{dir: mediaDir, ffmpeg: ffmpeg, ffprobe: ffprobe, store: store, meta: make(map[string]cachedInfo)}
+	serverApp := &app{liveRecorderPort: cfg.LiveRecorderPort, dir: mediaDir, ffmpeg: ffmpeg, ffprobe: ffprobe, store: store, meta: make(map[string]cachedInfo)}
 	mux, err := serverApp.routes()
 	if err != nil {
 		return err
@@ -273,6 +279,7 @@ func (a *app) routes() (http.Handler, error) {
 		writeJSON(w, map[string]string{"status": "ok"})
 	})
 	mux.HandleFunc("GET /api/recordings", a.listHandler)
+	mux.HandleFunc("GET /api/live/{name}/stream", a.liveStreamHandler)
 	mux.HandleFunc("PATCH /api/watched", a.watchedHandler)
 	mux.HandleFunc("PATCH /api/progress", a.progressHandler)
 	mux.HandleFunc("PATCH /api/favorites", a.favoriteHandler)
@@ -350,7 +357,26 @@ func (a *app) listHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cannot read media folder", http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, map[string]any{"folder": a.dir, "recordings": files})
+	w.Header().Set("Cache-Control", "no-store")
+	result := map[string]any{"folder": a.dir, "recordings": files}
+	if a.liveRecorderPort != 0 {
+		live, err := a.listLive(r.Context())
+		if err != nil {
+			result["live_unavailable"] = true
+		}
+		known := make(map[string]bool, len(files))
+		for _, file := range files {
+			known[file.Name] = true
+		}
+		for _, file := range live {
+			if !known[file.Name] {
+				files = append(files, file)
+				known[file.Name] = true
+			}
+		}
+		result["recordings"] = files
+	}
+	writeJSON(w, result)
 }
 
 func (a *app) deleteHandler(w http.ResponseWriter, r *http.Request) {

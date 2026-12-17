@@ -368,3 +368,29 @@ test("a failing emote provider retries without refetching healthy providers or m
   assert.equal(calls.get(healthy), 1);
   assert.equal(calls.get(missing), 1);
 });
+
+test("a live recording plays in the usual player without writing archive progress", async () => {
+  const { document, run, recording, requests, storage } = await player({
+    recording: { live: true, has_chat: false }, initializeOnly: true
+  });
+  assert.equal(document.querySelector(".row-date").textContent, "Live");
+  assert.equal(document.querySelector(".row-delete").disabled, true);
+  await run(`openRecording(${JSON.stringify(recording.name)})`);
+  assert.match(run("view.media.src"), /^\/api\/live\/.+\/stream$/);
+  assert.equal(document.getElementById("seek").disabled, true);
+  assert.equal(document.getElementById("bookmarks-panel").hidden, true);
+  run("view.media.currentTime = 30; view.media.dispatchEvent(new Event('timeupdate')); togglePlayback()");
+  assert.equal(run("view.media.getAttribute('src')"), null);
+  run("togglePlayback()");
+  assert.match(run("view.media.src"), /^\/api\/live\/.+\/stream$/);
+  run("view.media.ended = true; view.media.dispatchEvent(new Event('ended'))");
+  await tick();
+  assert.equal(requests.some(({ url }) => url === "/api/progress" || url === "/api/watched"), false);
+  assert.equal(JSON.parse(storage.get("twitch-listener-positions-v1"))[recording.name], undefined);
+
+  recording.live = false;
+  await run("refresh()");
+  await run(`openRecording(${JSON.stringify(recording.name)})`);
+  assert.match(run("view.media.src"), /^\/api\/recordings\/.+\/stream\?start=0\.000$/);
+  assert.equal(document.getElementById("seek").disabled, false);
+});
