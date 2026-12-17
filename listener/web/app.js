@@ -1,5 +1,5 @@
 const el = Object.fromEntries([
-  "folder", "total-count", "unwatched-count", "watched-count", "refresh",
+  "folder", "live-shortcut", "total-count", "unwatched-count", "watched-count", "refresh",
   "search", "sort", "select-visible", "selection-count", "mark-selected",
   "unmark-selected", "mark-all", "list", "list-empty",
   "player-panel", "artwork", "avatar", "avatar-fallback", "player-body", "video", "audio", "player-title", "player-subtitle",
@@ -104,6 +104,7 @@ function formatRecordingDate(date) {
 function visibleRecordings() {
   const query = el.search.value.trim().toLowerCase();
   const files = view.recordings.filter((file) => {
+    if (file.live) return false;
     if (view.filter === "watched" && !file.watched) return false;
     if (view.filter === "unwatched" && file.watched) return false;
     if (view.filter === "favorites" && !file.favorite) return false;
@@ -115,14 +116,18 @@ function visibleRecordings() {
     files.sort((a, b) => new Date(a.modified) - new Date(b.modified));
     if (el.sort.value === "newest") files.reverse();
   }
-  return files;
+  return [...view.recordings.filter((file) => file.live), ...files];
 }
 
 function renderStats() {
-  const watched = view.recordings.filter((file) => file.watched).length;
-  el["total-count"].textContent = view.recordings.length;
+  const live = view.recordings.filter((file) => file.live).length;
+  const archived = view.recordings.length - live;
+  const watched = view.recordings.filter((file) => !file.live && file.watched).length;
+  el["total-count"].textContent = archived;
   el["watched-count"].textContent = watched;
-  el["unwatched-count"].textContent = view.recordings.length - watched;
+  el["unwatched-count"].textContent = archived - watched;
+  el["live-shortcut"].hidden = live === 0;
+  el["live-shortcut"].textContent = `${live} Live`;
 }
 
 function renderList() {
@@ -133,7 +138,7 @@ function renderList() {
     const { channel, date } = recordingParts(file.name);
     const isPlaying = view.current === file.name && view.media && !view.media.paused && !view.media.ended;
     const row = document.createElement("div");
-    row.className = "recording-row" + (view.current === file.name ? " active" : "") + (file.watched ? " watched" : "");
+    row.className = "recording-row" + (file.live ? " row-live" : "") + (view.current === file.name ? " active" : "") + (file.watched ? " watched" : "");
     row.setAttribute("role", "button");
     row.setAttribute("tabindex", "0");
     row.setAttribute("aria-label", `${isPlaying ? "Pause" : "Play"} ${file.name}, ${file.live ? "live" : file.watched ? "watched" : "unwatched"}`);
@@ -862,6 +867,7 @@ for (const media of [el.video, el.audio]) {
 }
 
 el.refresh.addEventListener("click", refresh);
+el["live-shortcut"].addEventListener("click", () => el.list.querySelector(".row-live")?.focus());
 el.search.addEventListener("input", () => { renderList(); saveLocalState(true); });
 el.sort.addEventListener("change", () => { renderList(); saveLocalState(true); });
 document.querySelectorAll(".filter").forEach((button) => {

@@ -54,6 +54,8 @@ h1 { margin: 3px 0 0; font-size: 23px; letter-spacing: -.035em; }
 h2 { letter-spacing: -.04em; }
 .header-right { gap: 18px; color: #8d9ba9; font-size: 12px; }
 .service-status { white-space: nowrap; }
+.live-shortcut { color: #ff8994; border-color: #79404a; white-space: nowrap; }
+.live-shortcut:not([hidden]) + .service-status { display: none; }
 .status-dot {
   display: inline-block; width: 7px; height: 7px; margin-right: 7px;
   border-radius: 50%; background: #70e2ae;

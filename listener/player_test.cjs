@@ -440,3 +440,25 @@ test("Play can find an archive that arrived after the live feed ended", async ()
   await run("togglePlayback()");
   assert.match(run("view.media.src"), /^\/api\/recordings\/.+\/stream\?start=0\.000$/);
 });
+
+
+test("live recordings are pinned and visible with a saved archive filter and search", async () => {
+  const saved = new Map([["twitch-listener-player-v1", JSON.stringify({
+    filter: "favorites", sort: "name", search: "archive"
+  })]]);
+  const archive = { name: "archive-2026-11-16.ts", favorite: true, watched: true };
+  const live = { name: "z-live-2026-11-16.ts", live: true };
+  const { document, Event } = await player({
+    initializeOnly: true, storage: saved, library: () => ({ recordings: [archive, live] })
+  });
+  const rows = [...document.querySelectorAll(".recording-row")];
+  assert.equal(rows.length, 2);
+  assert.ok(rows[0].classList.contains("row-live"));
+  const button = document.getElementById("live-shortcut");
+  assert.equal(button.hidden, false);
+  assert.equal(button.textContent, "1 Live");
+  let focused = false;
+  rows[0].focus = () => { focused = true; };
+  button.dispatchEvent(new Event("click"));
+  assert.equal(focused, true);
+});
