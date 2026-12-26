@@ -48,7 +48,7 @@ func (a *app) listLive(ctx context.Context) ([]recording, error) {
 	files := make([]recording, 0, len(captures))
 	for _, capture := range captures {
 		if validName(capture.Name) {
-			files = append(files, recording{Name: capture.Name, Modified: capture.Started, Live: true})
+			files = append(files, recording{Name: capture.Name, Modified: capture.Started, Live: true, Bookmarks: a.store.bookmarks(capture.Name)})
 		}
 	}
 	return files, nil

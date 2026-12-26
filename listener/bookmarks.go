@@ -25,8 +25,24 @@ var errBookmarkNotFound = errors.New("bookmark not found")
 
 func (a *app) bookmarkHandler(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	path, file, err := a.file(name)
-	if err != nil {
+	if !validName(name) {
+		http.NotFound(w, r)
+		return
+	}
+	receivedAt := time.Now()
+	path, size, modified, err := a.mediaSource(name)
+	var liveStart time.Time
+	if err != nil && a.liveRecorderPort != 0 {
+		captures, _ := a.listLive(r.Context())
+		for _, capture := range captures {
+			if capture.Name == name {
+				liveStart = capture.Modified
+				break
+			}
+		}
+	}
+	isLive := !liveStart.IsZero()
+	if err != nil && !isLive {
 		http.NotFound(w, r)
 		return
 	}
@@ -44,6 +60,7 @@ func (a *app) bookmarkHandler(w http.ResponseWriter, r *http.Request) {
 		var request struct {
 			Seconds *float64 `json:"seconds"`
 			Label   string   `json:"label"`
+			Live    bool     `json:"live,omitempty"`
 		}
 		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048))
 		decoder.DisallowUnknownFields()
@@ -56,21 +73,31 @@ func (a *app) bookmarkHandler(w http.ResponseWriter, r *http.Request) {
 			// Do not drain an unfinished upload after clearing its read deadline.
 			w.Header().Set("Connection", "close")
 		}
-		if decodeErr != nil || request.Seconds == nil ||
-			math.IsNaN(*request.Seconds) || math.IsInf(*request.Seconds, 0) || *request.Seconds < 0 ||
-			utf8.RuneCountInString(request.Label) > 120 {
+		if decodeErr != nil || utf8.RuneCountInString(request.Label) > 120 ||
+			(!request.Live && (request.Seconds == nil || math.IsNaN(*request.Seconds) ||
+				math.IsInf(*request.Seconds, 0) || *request.Seconds < 0)) {
 			http.Error(w, "invalid bookmark", http.StatusBadRequest)
 			return
 		}
 		controller.SetReadDeadline(time.Time{})
-		info, err := a.probe(r.Context(), name, path, file)
-		if err != nil {
-			http.Error(w, "cannot inspect recording", http.StatusUnprocessableEntity)
+		if request.Live != isLive {
+			http.Error(w, "recording status changed; refresh and try again", http.StatusConflict)
 			return
 		}
-		if *request.Seconds >= info.Duration {
-			http.Error(w, "bookmark must be inside the recording", http.StatusBadRequest)
-			return
+		var seconds float64
+		if request.Live {
+			seconds = max(0, receivedAt.Sub(liveStart).Seconds())
+		} else {
+			seconds = *request.Seconds
+			info, err := a.probe(r.Context(), name, path, size, modified)
+			if err != nil {
+				http.Error(w, "cannot inspect recording", http.StatusUnprocessableEntity)
+				return
+			}
+			if seconds >= info.Duration {
+				http.Error(w, "bookmark must be inside the recording", http.StatusBadRequest)
+				return
+			}
 		}
 		label := strings.TrimSpace(request.Label)
 		if label == "" {
@@ -81,13 +108,13 @@ func (a *app) bookmarkHandler(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "cannot create bookmark", http.StatusInternalServerError)
 			return
 		}
-		item = bookmark{ID: hex.EncodeToString(id[:]), Seconds: *request.Seconds, Label: label}
+		item = bookmark{ID: hex.EncodeToString(id[:]), Seconds: seconds, Label: label}
 	}
 	if r.Method != http.MethodGet {
 		a.recordingMu.Lock()
 		defer a.recordingMu.Unlock()
 		// Deletion may have completed while the request was being decoded or probed.
-		if _, _, err := a.file(name); err != nil {
+		if !isLive && !a.hasRecording(name) {
 			http.NotFound(w, r)
 			return
 		}

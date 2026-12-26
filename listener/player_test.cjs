@@ -39,7 +39,10 @@ async function player(options = {}) {
       value = {seconds: update.seconds, stamp: recording.progress_stamp};
     }
     else if (url.includes("/bookmarks")) {
-      if (request.method === "POST") recording.bookmarks.push({ ...JSON.parse(request.body), id: "saved-bookmark" });
+      if (request.method === "POST") {
+        const { live, seconds, label } = JSON.parse(request.body);
+        recording.bookmarks.push({ id: "saved-bookmark", seconds: live ? 90 : seconds, label });
+      }
       if (request.method === "DELETE") recording.bookmarks = [];
       value = { bookmarks: structuredClone(recording.bookmarks) };
     }
@@ -378,7 +381,14 @@ test("a live recording plays in the usual player without writing archive progres
   await run(`openRecording(${JSON.stringify(recording.name)})`);
   assert.match(run("view.media.src"), /^\/api\/live\/.+\/stream$/);
   assert.equal(document.getElementById("seek").disabled, true);
-  assert.equal(document.getElementById("bookmarks-panel").hidden, true);
+  assert.equal(document.getElementById("bookmarks-panel").hidden, false);
+  document.getElementById("bookmark-note").value = "Live highlight";
+  document.getElementById("add-bookmark").click();
+  await tick();
+  const saved = requests.find(({ method, url }) => method === "POST" && url.endsWith("/bookmarks"));
+  assert.deepEqual(JSON.parse(saved.body), { live: true, label: "Live highlight" });
+  assert.match(document.querySelector(".bookmark-label").textContent, /1:30 · Live highlight/);
+  assert.equal(document.querySelector(".bookmark-marker"), null);
   run("view.media.currentTime = 30; view.media.dispatchEvent(new Event('timeupdate')); togglePlayback()");
   assert.equal(run("view.media.getAttribute('src')"), null);
   run("togglePlayback()");
@@ -389,11 +399,77 @@ test("a live recording plays in the usual player without writing archive progres
   assert.equal(JSON.parse(storage.get("twitch-listener-positions-v1"))[recording.name], undefined);
 
   recording.live = false;
+  document.getElementById("bookmark-note").value = "Draft note";
   await run("refresh()");
+  assert.equal(document.getElementById("add-bookmark").disabled, true);
+  await run("changeBookmark()");
+  assert.equal(requests.filter(({ method, url }) => method === "POST" && url.endsWith("/bookmarks")).length, 1);
   run("view.media.paused = true;");
   await run("togglePlayback()");
   assert.match(run("view.media.src"), /^\/api\/recordings\/.+\/stream\?start=0\.000$/);
   assert.equal(document.getElementById("seek").disabled, false);
+  assert.equal(document.getElementById("add-bookmark").disabled, false);
+  assert.equal(document.getElementById("bookmark-note").value, "Draft note");
+  assert.match(document.querySelector(".bookmark-jump").textContent, /1:30 · Live highlight/);
+  document.querySelector(".bookmark-jump").click();
+  assert.match(run("view.media.src"), /start=90\.000$/);
+});
+
+test("a live bookmark miss refreshes the library and keeps the note through finalization", async () => {
+  let library = {};
+  const { document, run, recording, requests, context } = await player({
+    recording: { live: true }, initializeOnly: true, library: () => library
+  });
+  await run(`openRecording(${JSON.stringify(recording.name)})`);
+  const fetch = context.fetch;
+  context.fetch = (url, options) => url.endsWith("/bookmarks") && options?.method === "POST" && recording.live
+    ? Promise.resolve({ ok: false, status: 404, text: async () => "404 page not found" })
+    : fetch(url, options);
+  const note = document.getElementById("bookmark-note");
+  note.value = "Keep this highlight";
+  library = { recordings: [] };
+  const listRequests = requests.filter(({ url }) => url === "/api/recordings").length;
+  await run("changeBookmark()");
+  assert.equal(requests.filter(({ url }) => url === "/api/recordings").length, listRequests + 1);
+  assert.match(document.getElementById("notice").textContent, /still be reaching the library/);
+  assert.equal(note.value, "Keep this highlight");
+
+  recording.live = false;
+  library = {};
+  await run("refresh()");
+  await run("openRecording(view.current, { shouldPlay: false })");
+  assert.equal(note.value, "Keep this highlight");
+  await run("changeBookmark()");
+  assert.equal(recording.bookmarks[0].label, "Keep this highlight");
+});
+
+test("live bookmark recovery keeps availability warnings and the draft", async (t) => {
+  for (const { status, library, warning } of [
+    { status: 200, library: { recordings: [], live_unavailable: true }, warning: "Live recordings unavailable" },
+    { status: 503, warning: "Library unavailable" }
+  ]) {
+    await t.test(warning, async () => {
+      const { document, run, recording, context } = await player({
+        recording: { live: true }, initializeOnly: true
+      });
+      await run(`openRecording(${JSON.stringify(recording.name)})`);
+      const fetch = context.fetch;
+      context.fetch = async (url, options) => {
+        if (url === "/api/recordings") {
+          return { ok: status === 200, status, json: async () => library, text: async () => "Service unavailable" };
+        }
+        if (url.endsWith("/bookmarks") && options?.method === "POST") {
+          return { ok: false, status: 404, text: async () => "404 page not found" };
+        }
+        return fetch(url, options);
+      };
+      const note = document.getElementById("bookmark-note");
+      note.value = "Keep this highlight";
+      await run("changeBookmark()");
+      assert.ok(document.getElementById("notice").textContent.startsWith(warning));
+      assert.equal(note.value, "Keep this highlight");
+    });
+  }
 });
 
 test("a live interruption reconnects once and checks recorder availability before reporting an end", async () => {
@@ -461,4 +537,23 @@ test("live recordings are pinned and visible with a saved archive filter and sea
   rows[0].focus = () => { focused = true; };
   button.dispatchEvent(new Event("click"));
   assert.equal(focused, true);
+});
+
+test("Drive rows show a cloud and put icon-only download before the favorite", async () => {
+  const remote = { name: "cloud-2026-12-01.ts", modified: "2026-12-01", size: 1000, remote: true, watched: true };
+  const local = { name: "local-2026-12-02.ts", modified: "2026-12-02", size: 1000 };
+  const { document, requests, Event } = await player({
+    initializeOnly: true, library: () => ({ recordings: [local, remote] })
+  });
+  const download = document.querySelector(".row-download");
+  const remoteRow = download.closest(".recording-row");
+  const localRow = document.querySelector(".row-delete").closest(".recording-row");
+  assert.ok(remoteRow.querySelector(".row-cloud svg"));
+  assert.equal(download.textContent, "");
+  assert.equal(download.getAttribute("aria-label"), `Download ${remote.name}`);
+  assert.equal(download.nextElementSibling.className, "favorite-button row-favorite");
+  assert.equal(localRow.querySelector(".row-favorite").nextElementSibling.className, "row-delete");
+  download.dispatchEvent(new Event("click", { bubbles: true }));
+  await tick();
+  assert.ok(requests.some(({ url, method }) => url === `/api/recordings/${remote.name}/download` && method === "POST"));
 });

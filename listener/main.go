@@ -32,6 +32,8 @@ import (
 var webFiles embed.FS
 
 type config struct {
+	ArchiveRemote    string `json:"archive_remote,omitempty"`
+	ArchiveEvict     bool   `json:"archive_evict,omitempty"`
 	LiveRecorderPort int    `json:"live_recorder_port,omitempty"`
 	MediaDir         string `json:"media_dir"`
 	ListenAddr       string `json:"listen_addr"`
@@ -42,6 +44,8 @@ type config struct {
 }
 
 type recording struct {
+	Remote        bool          `json:"remote,omitempty"`
+	Archived      bool          `json:"archived,omitempty"`
 	Live          bool          `json:"live,omitempty"`
 	Name          string        `json:"name"`
 	Size          int64         `json:"size"`
@@ -77,6 +81,7 @@ var imageTag = regexp.MustCompile(`(?i)<meta\b[^>]*\b(?:property|name)=["'](?:og
 var imageContent = regexp.MustCompile(`(?i)\bcontent=["']([^"']+)["']`)
 
 type watchedFile struct {
+	ArchiveBatch   string                   `json:"archive_batch,omitempty"`
 	Watched        map[string]bool          `json:"watched"`
 	Progress       map[string]float64       `json:"progress,omitempty"`
 	ProgressStamps map[string]progressStamp `json:"progress_stamps,omitempty"`
@@ -99,6 +104,9 @@ type watchedStore struct {
 }
 
 type app struct {
+	archive          *driveArchive
+	archiveEvict     bool
+	restoreMu        sync.Mutex
 	liveRecorderPort int
 	recordingMu      sync.Mutex // Serializes favorite changes with deletion.
 	dir              string
@@ -171,6 +179,13 @@ func run(configPath string) error {
 		return err
 	}
 	serverApp := &app{liveRecorderPort: cfg.LiveRecorderPort, dir: mediaDir, ffmpeg: ffmpeg, ffprobe: ffprobe, store: store, meta: make(map[string]cachedInfo)}
+	if cfg.ArchiveRemote != "" {
+		serverApp.archive, err = newDriveArchive(cfg.ArchiveRemote)
+		if err != nil {
+			return err
+		}
+		serverApp.archiveEvict = cfg.ArchiveEvict
+	}
 	mux, err := serverApp.routes()
 	if err != nil {
 		return err
@@ -205,12 +220,18 @@ func run(configPath string) error {
 		}
 		listeners = append(listeners, listener)
 	}
+	if serverApp.archive != nil {
+		serverApp.archive.base = "http://" + listeners[0].Addr().String()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go serverApp.archiveLoop(ctx)
+	}
 	serverErrors := make(chan error, len(listeners))
 	for i, listener := range listeners {
-		addr := addresses[i]
+		addr := listener.Addr().String()
 		handler := http.Handler(mux)
 		scheme := "http"
-		if addr != cfg.ListenAddr && lanTLS != nil {
+		if i > 0 && lanTLS != nil {
 			listener = tls.NewListener(listener, lanTLS)
 			handler = lanHandler
 			scheme = "https"
@@ -279,6 +300,8 @@ func (a *app) routes() (http.Handler, error) {
 		writeJSON(w, map[string]string{"status": "ok"})
 	})
 	mux.HandleFunc("GET /api/recordings", a.listHandler)
+	mux.HandleFunc("GET /api/archive/media/{name}", a.archiveMediaHandler)
+	mux.HandleFunc("POST /api/recordings/{name}/download", a.restoreHandler)
 	mux.HandleFunc("GET /api/live/{name}/stream", a.liveStreamHandler)
 	mux.HandleFunc("PATCH /api/watched", a.watchedHandler)
 	mux.HandleFunc("PATCH /api/progress", a.progressHandler)
@@ -294,7 +317,7 @@ func (a *app) routes() (http.Handler, error) {
 	return mux, nil
 }
 
-func (a *app) files() ([]recording, error) {
+func (a *app) localFiles() ([]recording, error) {
 	entries, err := os.ReadDir(a.dir)
 	if err != nil {
 		return nil, err
@@ -309,18 +332,54 @@ func (a *app) files() ([]recording, error) {
 		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		watched, progress, stamp := a.store.status(name)
 		chatInfo, chatErr := os.Lstat(chatPath(filepath.Join(a.dir, name)))
 		hasChat := chatErr == nil && chatInfo.Mode().IsRegular()
-		files = append(files, recording{Name: name, Size: info.Size(), Modified: info.ModTime(), Watched: watched, Favorite: a.store.isFavorite(name), Progress: progress, ProgressStamp: stamp, HasChat: hasChat, Bookmarks: a.store.bookmarks(name)})
+		files = append(files, a.recording(name, info.Size(), info.ModTime(), hasChat))
 	}
+	sortRecordings(files)
+	return files, nil
+}
+
+func (a *app) recording(name string, size int64, modified time.Time, hasChat bool) recording {
+	watched, progress, stamp := a.store.status(name)
+	return recording{Name: name, Size: size, Modified: modified, Watched: watched, Favorite: a.store.isFavorite(name), Progress: progress, ProgressStamp: stamp, HasChat: hasChat, Bookmarks: a.store.bookmarks(name)}
+}
+
+func (a *app) files() ([]recording, error) {
+	files, err := a.localFiles()
+	if err != nil || a.archive == nil {
+		return files, err
+	}
+	archived := a.archive.entries()
+	local := make(map[string]bool, len(files))
+	for i := range files {
+		name := files[i].Name
+		local[name] = true
+		_, files[i].Archived = archived[name]
+		_, cloudChat := archived[chatPath(name)]
+		files[i].HasChat = files[i].HasChat || cloudChat
+	}
+	for name, entry := range archived {
+		if !validName(name) || local[name] {
+			continue
+		}
+		_, hasChat := archived[chatPath(name)]
+		item := a.recording(name, entry.Size, entry.ModTime, hasChat)
+		item.Remote = true
+		item.Archived = true
+		files = append(files, item)
+	}
+	sortRecordings(files)
+	return files, nil
+}
+
+func sortRecordings(files []recording) {
 	sort.Slice(files, func(i, j int) bool {
 		if files[i].Modified.Equal(files[j].Modified) {
 			return files[i].Name < files[j].Name
 		}
 		return files[i].Modified.After(files[j].Modified)
 	})
-	return files, nil
 }
 
 func validName(name string) bool {
@@ -359,6 +418,9 @@ func (a *app) listHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	result := map[string]any{"folder": a.dir, "recordings": files}
+	if a.archive != nil && a.archive.entries() == nil {
+		result["archive_unavailable"] = true
+	}
 	if a.liveRecorderPort != 0 {
 		live, err := a.listLive(r.Context())
 		if err != nil {
@@ -380,9 +442,13 @@ func (a *app) listHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *app) deleteHandler(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if r.URL.Query().Get("local") == "1" {
+		a.removeLocalArchiveCopy(w, r, name)
+		return
+	}
 	a.recordingMu.Lock()
 	defer a.recordingMu.Unlock()
-	name := r.PathValue("name")
 	path, _, err := a.file(name)
 	if err != nil {
 		http.NotFound(w, r)
@@ -391,6 +457,12 @@ func (a *app) deleteHandler(w http.ResponseWriter, r *http.Request) {
 	if a.store.isFavorite(name) {
 		http.Error(w, "favorite recordings are protected; remove the star before deleting", http.StatusConflict)
 		return
+	}
+	if a.archive != nil {
+		if _, archived := a.archive.entries()[name]; archived {
+			http.Error(w, "use Remove local copy for archived recordings", http.StatusConflict)
+			return
+		}
 	}
 	if err := os.Remove(path); err != nil {
 		log.Printf("Delete failed for %s: %v", name, err)
@@ -424,13 +496,16 @@ func chatPath(mediaPath string) string {
 
 func (a *app) chatHandler(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	path, _, err := a.file(name)
-	if err != nil {
+	if !a.hasRecording(name) {
 		http.NotFound(w, r)
 		return
 	}
-	sidecar := chatPath(path)
+	sidecar := chatPath(filepath.Join(a.dir, name))
 	entry, err := os.Lstat(sidecar)
+	if errors.Is(err, os.ErrNotExist) && a.archive != nil {
+		a.serveArchive(w, r, chatPath(name), "application/x-ndjson; charset=utf-8")
+		return
+	}
 	if err != nil || !entry.Mode().IsRegular() {
 		http.NotFound(w, r)
 		return
@@ -480,7 +555,7 @@ func (a *app) watchedHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for _, name := range request.Names {
-			if _, _, err := a.file(name); err != nil {
+			if !a.hasRecording(name) {
 				http.Error(w, "recording not found", http.StatusBadRequest)
 				return
 			}
@@ -507,7 +582,7 @@ func (a *app) favoriteHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	a.recordingMu.Lock()
 	defer a.recordingMu.Unlock()
-	if _, _, err := a.file(request.Name); err != nil {
+	if !a.hasRecording(request.Name) {
 		http.Error(w, "recording not found", http.StatusBadRequest)
 		return
 	}
@@ -530,7 +605,7 @@ func (a *app) progressHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid progress", http.StatusBadRequest)
 		return
 	}
-	if _, _, err := a.file(request.Name); err != nil {
+	if !a.hasRecording(request.Name) {
 		http.Error(w, "recording not found", http.StatusBadRequest)
 		return
 	}
@@ -552,12 +627,12 @@ func (a *app) progressHandler(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) infoHandler(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	path, file, err := a.file(name)
+	path, size, modified, err := a.mediaSource(name)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	info, err := a.probe(r.Context(), name, path, file)
+	info, err := a.probe(r.Context(), name, path, size, modified)
 	if err != nil {
 		log.Printf("Probe failed for %s: %v", name, err)
 		http.Error(w, "cannot inspect recording", http.StatusUnprocessableEntity)
@@ -679,17 +754,33 @@ func profileImageURL(page []byte) string {
 	return ""
 }
 
-func (a *app) probe(ctx context.Context, name, path string, file os.FileInfo) (mediaInfo, error) {
+func (a *app) probe(ctx context.Context, name, path string, size int64, modified time.Time) (mediaInfo, error) {
+	key := name
+	if len(a.archiveInputOptions(path)) != 0 {
+		key = path
+	}
 	a.metaMu.Lock()
-	cached, ok := a.meta[name]
+	cached, ok := a.meta[key]
 	a.metaMu.Unlock()
-	if ok && cached.size == file.Size() && cached.modified.Equal(file.ModTime()) {
+	if ok && cached.size == size && cached.modified.Equal(modified) {
 		return cached.info, nil
 	}
+	info, err := a.probeSource(ctx, path)
+	if err != nil {
+		return mediaInfo{}, err
+	}
+	a.metaMu.Lock()
+	a.meta[key] = cachedInfo{size: size, modified: modified, info: info}
+	a.metaMu.Unlock()
+	return info, nil
+}
+
+func (a *app) probeSource(ctx context.Context, path string) (mediaInfo, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	command := exec.CommandContext(probeCtx, a.ffprobe, "-v", "error", "-show_entries",
-		"format=duration:stream=codec_type", "-of", "json", path)
+	args := []string{"-v", "error", "-show_entries", "format=duration:stream=codec_type", "-of", "json"}
+	args = append(args, a.archiveInputOptions(path)...)
+	command := exec.CommandContext(probeCtx, a.ffprobe, append(args, path)...)
 	hideCommandWindow(command)
 	output, err := command.Output()
 	if err != nil {
@@ -707,7 +798,7 @@ func (a *app) probe(ctx context.Context, name, path string, file os.FileInfo) (m
 		return mediaInfo{}, err
 	}
 	duration, err := strconv.ParseFloat(result.Format.Duration, 64)
-	if err != nil || duration <= 0 {
+	if err != nil || duration <= 0 || math.IsNaN(duration) || math.IsInf(duration, 0) {
 		return mediaInfo{}, errors.New("recording duration is unavailable")
 	}
 	info := mediaInfo{Duration: duration}
@@ -724,9 +815,6 @@ func (a *app) probe(ctx context.Context, name, path string, file os.FileInfo) (m
 	if info.Kind == "" {
 		return mediaInfo{}, errors.New("recording has no audio or video stream")
 	}
-	a.metaMu.Lock()
-	a.meta[name] = cachedInfo{size: file.Size(), modified: file.ModTime(), info: info}
-	a.metaMu.Unlock()
 	return info, nil
 }
 
@@ -742,12 +830,12 @@ func (w flushWriter) Write(data []byte) (int, error) {
 
 func (a *app) streamHandler(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	path, file, err := a.file(name)
+	path, size, modified, err := a.mediaSource(name)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	info, err := a.probe(r.Context(), name, path, file)
+	info, err := a.probe(r.Context(), name, path, size, modified)
 	if err != nil {
 		http.Error(w, "cannot inspect recording", http.StatusUnprocessableEntity)
 		return
@@ -764,6 +852,7 @@ func (a *app) streamHandler(w http.ResponseWriter, r *http.Request) {
 	if start > 0 {
 		args = append(args, "-ss", strconv.FormatFloat(start, 'f', 3, 64))
 	}
+	args = append(args, a.archiveInputOptions(path)...)
 	args = append(args, "-i", path, "-map", "0:v:0?", "-map", "0:a:0?",
 		"-dn", "-sn", "-c:v", "copy", "-c:a", "aac", "-b:a", "320k", "-avoid_negative_ts", "make_zero",
 		"-movflags", "+frag_keyframe+empty_moov+default_base_moof",

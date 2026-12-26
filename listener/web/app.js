@@ -20,7 +20,7 @@ let videoClickTimer;
 let seekReleaseTimer;
 let avatarRetryTimer;
 const view = {
-  recordings: [], selected: new Set(), favoritePending: new Set(), filter: "all", current: null,
+  recordings: [], selected: new Set(), favoritePending: new Set(), downloadPending: new Set(), filter: "all", current: null,
   info: null, media: null, start: 0, position: 0, seeking: false, loading: false,
   playing: false, requestedPlay: false, retryCount: 0, streamVersion: 0,
   leaving: false, lastProgressSave: 0, lastLocalSave: 0,
@@ -141,7 +141,7 @@ function renderList() {
     row.className = "recording-row" + (file.live ? " row-live" : "") + (view.current === file.name ? " active" : "") + (file.watched ? " watched" : "");
     row.setAttribute("role", "button");
     row.setAttribute("tabindex", "0");
-    row.setAttribute("aria-label", `${isPlaying ? "Pause" : "Play"} ${file.name}, ${file.live ? "live" : file.watched ? "watched" : "unwatched"}`);
+    row.setAttribute("aria-label", `${isPlaying ? "Pause" : "Play"} ${file.name}, ${file.live ? "live" : file.watched ? "watched" : "unwatched"}${file.remote ? ", stored on Google Drive" : ""}`);
     const checkbox = document.createElement("input");
     checkbox.type = "checkbox";
     checkbox.className = "row-check";
@@ -162,8 +162,18 @@ function renderList() {
     main.className = "row-main";
     const title = document.createElement("div");
     title.className = "row-title";
-    title.textContent = channel;
     title.title = file.name;
+    if (file.remote) {
+      const cloud = document.createElement("span");
+      cloud.className = "row-cloud";
+      cloud.title = "Stored on Google Drive";
+      cloud.innerHTML = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M19.35 10.04A7.5 7.5 0 0 0 5.26 8.08 6 6 0 0 0 6 20h13a5 5 0 0 0 .35-9.96Z"/></svg>';
+      title.append(cloud);
+    }
+    const titleText = document.createElement("span");
+    titleText.className = "row-title-text";
+    titleText.textContent = channel;
+    title.append(titleText);
     const meta = document.createElement("div");
     meta.className = "row-meta";
     meta.textContent = file.live ? file.name : `${file.name} · ${formatSize(file.size)}${file.has_chat ? " · chat" : ""}`;
@@ -190,24 +200,42 @@ function renderList() {
       event.stopPropagation();
       setFavorite(file.name, !file.favorite);
     });
-    row.append(favoriteButton);
-    const deleteButton = document.createElement("button");
-    deleteButton.type = "button";
-    deleteButton.className = "row-delete";
-    deleteButton.title = file.favorite ? "Remove the favorite star before deleting" : `Delete ${file.name}`;
-    deleteButton.disabled = Boolean(file.live || file.favorite) || view.favoritePending.has(file.name);
-    deleteButton.setAttribute("aria-label", `Delete ${file.name}`);
-    deleteButton.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M10 4h4M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg>';
-    deleteButton.addEventListener("click", async (event) => {
-      event.stopPropagation();
-      deleteButton.disabled = true;
-      try {
-        await deleteRecording(file.name);
-      } finally {
-        deleteButton.disabled = Boolean(file.live || file.favorite) || view.favoritePending.has(file.name);
-      }
-    });
-    row.append(deleteButton);
+    const actions = document.createElement("div");
+    actions.className = "row-actions";
+    actions.append(favoriteButton);
+    if (file.remote) {
+      const download = document.createElement("button");
+      download.type = "button";
+      download.className = "row-download";
+      download.disabled = view.downloadPending.has(file.name);
+      download.title = download.disabled ? "Downloading…" : "Download recording and chat";
+      download.setAttribute("aria-label", download.disabled ? `Downloading ${file.name}` : `Download ${file.name}`);
+      download.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-4-4 4 4 4-4M4 16v4h16v-4"/></svg>';
+      download.addEventListener("click", (event) => {
+        event.stopPropagation();
+        downloadRecording(file.name);
+      });
+      actions.prepend(download);
+    } else {
+      const deleteButton = document.createElement("button");
+      deleteButton.type = "button";
+      deleteButton.className = "row-delete";
+      deleteButton.title = file.favorite ? "Remove the favorite star before deleting" : `Delete ${file.name}`;
+      deleteButton.disabled = Boolean(file.live || file.favorite) || view.favoritePending.has(file.name);
+      deleteButton.setAttribute("aria-label", `Delete ${file.name}`);
+      deleteButton.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M10 4h4M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg>';
+      deleteButton.addEventListener("click", async (event) => {
+        event.stopPropagation();
+        deleteButton.disabled = true;
+        try {
+          await deleteRecording(file.name);
+        } finally {
+          deleteButton.disabled = Boolean(file.live || file.favorite) || view.favoritePending.has(file.name);
+        }
+      });
+      actions.append(deleteButton);
+    }
+    row.append(actions);
     row.addEventListener("click", () => openRecording(file.name));
     row.addEventListener("keydown", (event) => {
       if (event.target === row && (event.key === "Enter" || event.key === " ")) {
@@ -245,7 +273,10 @@ async function refresh() {
     updateFavoriteButton();
     updateChatButton();
     renderBookmarks();
-    notify(result.live_unavailable ? "Live recordings unavailable. Check the recorder connection." : "");
+    const notices = [];
+    if (result.live_unavailable) notices.push("Live recordings unavailable. Check the recorder connection.");
+    if (result.archive_unavailable) notices.push("Google Drive archive unavailable.");
+    notify(notices.join(" "));
     return result;
   } catch (error) {
     notify(`Library unavailable: ${error.message}`);
@@ -289,13 +320,32 @@ async function setFavorite(name, favorite) {
   }
 }
 
+async function downloadRecording(name) {
+  if (view.downloadPending.has(name)) return;
+  view.downloadPending.add(name);
+  renderList();
+  try {
+    await api(`/api/recordings/${encodeURIComponent(name)}/download`, { method: "POST" });
+    await refresh();
+    notify(`Downloaded ${name} to the local library`);
+  } catch (error) {
+    notify(`Could not download ${name}: ${error.message}`);
+  } finally {
+    view.downloadPending.delete(name);
+    renderList();
+  }
+}
+
 async function deleteRecording(name) {
   const file = view.recordings.find((item) => item.name === name);
   if (file?.favorite || view.favoritePending.has(name)) {
     notify("Favorite recordings are protected. Remove the star before deleting.");
     return;
   }
-  if (!window.confirm(`Permanently delete ${name} from ${el.folder.textContent}? Its chat and bookmarks will also be removed.`)) return;
+  const message = file?.archived
+    ? `Remove the local copy of ${name}? It will remain playable from Google Drive.`
+    : `Permanently delete ${name} from ${el.folder.textContent}? Its chat and bookmarks will also be removed.`;
+  if (!window.confirm(message)) return;
   const wasCurrent = view.current === name;
   const position = view.start + (view.media?.currentTime || 0);
   if (wasCurrent) {
@@ -307,8 +357,8 @@ async function deleteRecording(name) {
     stopMedia();
   }
   try {
-    await api(`/api/recordings/${encodeURIComponent(name)}`, { method: "DELETE" });
-    delete localPositions[name];
+    await api(`/api/recordings/${encodeURIComponent(name)}${file?.archived ? "?local=1" : ""}`, { method: "DELETE" });
+    if (!file?.archived) delete localPositions[name];
     saveLocalState(true);
     view.selected.delete(name);
     if (wasCurrent) {
@@ -328,7 +378,7 @@ async function deleteRecording(name) {
       saveLocalState(true, 0);
     }
     await refresh();
-    notify(`Deleted ${name}`);
+    notify(file?.archived ? `Removed local copy of ${name}` : `Deleted ${name}`);
   } catch (error) {
     if (wasCurrent) await openRecording(name, { start: position, shouldPlay: false });
     notify(`Could not delete ${name}: ${error.message}`);
@@ -537,11 +587,13 @@ async function openRecording(name, options = {}) {
     return;
   }
   const { channel, date } = recordingParts(name);
+  const bookmarkNote = view.current === name ? el["bookmark-note"].value : "";
   saveLocalState(true);
   saveProgress(true);
   stopMedia();
   const version = view.streamVersion;
   resetChat();
+  el["bookmark-note"].value = bookmarkNote;
   view.current = name;
   view.info = null;
   view.start = 0;
@@ -630,28 +682,35 @@ function seekTo(seconds) {
 
 function renderBookmarks() {
   const file = view.recordings.find((item) => item.name === view.current);
-  const available = Boolean(file && view.info && !view.info.live);
+  const available = Boolean(file && view.info);
+  const live = Boolean(view.info?.live);
+  const finished = live && file && !file.live;
+  el["add-bookmark"].textContent = finished ? "Press Play to bookmark" : live ? "Bookmark live now" : "Bookmark this moment";
   el["bookmarks-panel"].hidden = !available;
-  el["add-bookmark"].disabled = !available || view.bookmarkPending.has(view.current);
+  el["add-bookmark"].disabled = !available || finished || view.bookmarkPending.has(view.current);
   el["bookmark-markers"].replaceChildren();
   el["bookmark-list"].replaceChildren();
   if (!available) return;
   for (const bookmark of file.bookmarks || []) {
     const label = `${formatTime(bookmark.seconds)} · ${bookmark.label}`;
-    const marker = document.createElement("button");
-    marker.type = "button";
-    marker.className = "bookmark-marker";
-    marker.style.left = `${Math.max(0, Math.min(100, bookmark.seconds / view.info.duration * 100))}%`;
-    marker.title = label;
-    marker.setAttribute("aria-label", `Jump to bookmark ${label}`);
-    marker.addEventListener("click", () => seekTo(bookmark.seconds));
-    el["bookmark-markers"].append(marker);
+    if (!live) {
+      const marker = document.createElement("button");
+      marker.type = "button";
+      marker.className = "bookmark-marker";
+      marker.style.left = `${Math.max(0, Math.min(100, bookmark.seconds / view.info.duration * 100))}%`;
+      marker.title = label;
+      marker.setAttribute("aria-label", `Jump to bookmark ${label}`);
+      marker.addEventListener("click", () => seekTo(bookmark.seconds));
+      el["bookmark-markers"].append(marker);
+    }
     const row = document.createElement("li");
-    const jump = document.createElement("button");
-    jump.type = "button";
-    jump.className = "bookmark-jump";
-    jump.textContent = label;
-    jump.addEventListener("click", () => seekTo(bookmark.seconds));
+    const entry = document.createElement(live ? "span" : "button");
+    entry.textContent = label;
+    entry.className = live ? "bookmark-label" : "bookmark-jump";
+    if (!live) {
+      entry.type = "button";
+      entry.addEventListener("click", () => seekTo(bookmark.seconds));
+    }
     const remove = document.createElement("button");
     remove.type = "button";
     remove.className = "bookmark-remove";
@@ -660,31 +719,46 @@ function renderBookmarks() {
     remove.setAttribute("aria-label", `Remove bookmark ${label}`);
     remove.disabled = view.bookmarkPending.has(view.current);
     remove.addEventListener("click", () => changeBookmark(bookmark.id));
-    row.append(jump, remove);
+    row.append(entry, remove);
     el["bookmark-list"].append(row);
   }
 }
 
 async function changeBookmark(removeID = null) {
   const name = view.current;
-  if (!name || !view.info || view.info.live || view.bookmarkPending.has(name)) return;
-  const seconds = currentPosition();
+  if (!name || !view.info || view.bookmarkPending.has(name)) return;
+  const live = Boolean(view.info.live);
+  const file = view.recordings.find((item) => item.name === name);
+  if (!file || (!removeID && live !== Boolean(file.live))) return;
+  const seconds = live ? null : currentPosition();
   const label = el["bookmark-note"].value.trim();
   view.bookmarkPending.add(name);
   renderBookmarks();
   try {
     const result = await api(`/api/recordings/${encodeURIComponent(name)}/bookmarks${removeID ? `/${encodeURIComponent(removeID)}` : ""}`, {
       method: removeID ? "DELETE" : "POST",
-      ...(removeID ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ seconds, label }) })
+      ...(removeID ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(live ? { live: true, label } : { seconds, label }) })
     });
     const file = view.recordings.find((item) => item.name === name);
     if (file) file.bookmarks = result.bookmarks;
     if (view.current === name) {
       if (!removeID && el["bookmark-note"].value.trim() === label) el["bookmark-note"].value = "";
-      notify(removeID ? "Bookmark removed." : `Bookmarked ${formatTime(seconds)}.`);
+      notify(removeID ? "Bookmark removed." : live ? "Live moment bookmarked." : `Bookmarked ${formatTime(seconds)}.`);
     }
   } catch (error) {
-    if (view.current === name) notify(`Could not save bookmark: ${error.message}`);
+    if (view.current !== name) return;
+    let message = `Could not save bookmark: ${error.message}`;
+    if (live && !removeID && (error.status === 404 || error.status === 409)) {
+      const library = await refresh();
+      if (view.current !== name || !library || library.live_unavailable) return;
+      const updated = library.recordings.find((item) => item.name === name);
+      if (updated && !updated.live) {
+        message = "Recording is ready. Press Play to bookmark.";
+      } else if (!updated) {
+        message = "Live playback ended. The recording may still be reaching the library. Your note is still in the player.";
+      }
+    }
+    notify(message);
   } finally {
     view.bookmarkPending.delete(name);
     renderBookmarks();

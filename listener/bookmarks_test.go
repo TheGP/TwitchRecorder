@@ -241,3 +241,55 @@ func TestBookmarkSaveFailureKeepsStateAndDeleteCleansBookmarks(t *testing.T) {
 		t.Fatal("deleting an otherwise unwatched recording left bookmarks", err)
 	}
 }
+
+func TestLiveBookmarksBecomeRecordingBookmarks(t *testing.T) {
+	a, handler, _ := bookmarkTestApp(t)
+	const name = "live-2026-12-24.ts"
+	started := time.Now().Add(-90 * time.Second)
+	recorder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/live" {
+			http.NotFound(w, r)
+			return
+		}
+		writeJSON(w, []map[string]any{{"name": name, "started": started}})
+	}))
+	defer recorder.Close()
+	_, port, err := net.SplitHostPort(recorder.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fmt.Sscan(port, &a.liveRecorderPort); err != nil {
+		t.Fatal(err)
+	}
+	request := func(method, endpoint, body string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, endpoint, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != want {
+			t.Fatalf("%s %s: got %d, want %d: %s", method, endpoint, w.Code, want, w.Body.String())
+		}
+		return w
+	}
+	endpoint := "/api/recordings/" + name + "/bookmarks"
+	request(http.MethodPost, endpoint, `{"seconds":5}`, http.StatusConflict)
+	request(http.MethodPost, endpoint, `{"live":true,"label":"Live highlight"}`, http.StatusOK)
+	items := a.store.bookmarks(name)
+	if len(items) != 1 || items[0].Seconds < 89 || items[0].Seconds > 95 || items[0].Label != "Live highlight" {
+		t.Fatalf("unexpected bookmark: %+v", items)
+	}
+	if w := request(http.MethodGet, "/api/recordings", "", http.StatusOK); !strings.Contains(w.Body.String(), items[0].ID) {
+		t.Fatal("live listing omitted the bookmark")
+	}
+	request(http.MethodDelete, endpoint+"/"+items[0].ID, "", http.StatusOK)
+	request(http.MethodPost, endpoint, `{"live":true,"label":"Keep this"}`, http.StatusOK)
+	if err := os.WriteFile(filepath.Join(a.dir, name), []byte("completed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.liveRecorderPort = 0
+	request(http.MethodPost, endpoint, `{"live":true}`, http.StatusConflict)
+	if w := request(http.MethodGet, endpoint, "", http.StatusOK); !strings.Contains(w.Body.String(), "Keep this") {
+		t.Fatal("completed recording lost its live bookmark")
+	}
+}
