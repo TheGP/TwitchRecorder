@@ -188,11 +188,11 @@ func monitorChannel(ctx context.Context, client *http.Client, clientID string, c
 			if ctx.Err() == nil {
 				log.Printf("Recording check failed for %s: %v", channel.login, err)
 			}
-		} else if isLive {
-			recording, err := nextRecordingPath(config.outputDir, channel.login, time.Now())
+		} else if isLive && recordings.begin() {
+			recording, err := reserveRecordingPath(config.outputDir, channel.login, time.Now())
 			if err != nil {
 				log.Printf("Cannot choose recording filename for %s: %v", channel.login, err)
-			} else if recordings.begin() {
+			} else {
 				log.Printf("%s stream %s is live; recording %s to %s", channel.login, streamID, channel.quality, recording.part)
 				chat := chatRecordingFor(recording)
 				chatCtx, stopChat := context.WithCancel(ctx)
@@ -231,9 +231,9 @@ func monitorChannel(ctx context.Context, client *http.Client, clientID string, c
 				} else if err := discardChatRecordingWithoutMedia(chat); err != nil {
 					log.Printf("Cannot discard chat recording without media for %s: %v", channel.login, err)
 				}
-				recordings.end()
 				log.Printf("Recording stopped for %s stream %s", channel.login, streamID)
 			}
+			recordings.end()
 		}
 
 		select {

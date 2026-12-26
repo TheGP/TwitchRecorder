@@ -11,10 +11,8 @@ import (
 )
 
 type recordingFile struct {
-	final      string
-	part       string
-	statePath  string
-	sequenceNo int
+	final string
+	part  string
 }
 
 func recordingBase(login string, start time.Time) string {
@@ -111,7 +109,7 @@ func primeRecordingSequence(outputDir, login string, start time.Time) error {
 	return nil
 }
 
-func nextRecordingPath(outputDir, login string, start time.Time) (recordingFile, error) {
+func reserveRecordingPath(outputDir, login string, start time.Time) (recordingFile, error) {
 	base := recordingBase(login, start)
 	statePath := recordingStatePath(outputDir, base)
 	stored, err := readSequence(statePath)
@@ -123,12 +121,16 @@ func nextRecordingPath(outputDir, login string, start time.Time) (recordingFile,
 		return recordingFile{}, err
 	}
 	number := max(stored, existing) + 1
+	// Live bookmarks may already refer to this filename if the capture fails.
+	if err := writeSequence(statePath, number); err != nil {
+		return recordingFile{}, err
+	}
 	name := base + ".ts"
 	if number > 1 {
 		name = fmt.Sprintf("%s-%d.ts", base, number)
 	}
 	final := filepath.Join(outputDir, name)
-	return recordingFile{final: final, part: final + ".part", statePath: statePath, sequenceNo: number}, nil
+	return recordingFile{final: final, part: final + ".part"}, nil
 }
 
 func completeRecording(recording recordingFile) (bool, error) {
@@ -141,15 +143,6 @@ func completeRecording(recording recordingFile) (bool, error) {
 	}
 	if info.Size() == 0 {
 		return false, os.Remove(recording.part)
-	}
-	stored, err := readSequence(recording.statePath)
-	if err != nil {
-		return false, err
-	}
-	if recording.sequenceNo > stored {
-		if err := writeSequence(recording.statePath, recording.sequenceNo); err != nil {
-			return false, err
-		}
 	}
 	if _, err := os.Stat(recording.final); err == nil {
 		return false, fmt.Errorf("final recording already exists: %s", recording.final)

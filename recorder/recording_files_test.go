@@ -10,7 +10,7 @@ import (
 func TestCompletedRecordingKeepsItsNumberAfterTransfer(t *testing.T) {
 	dir := t.TempDir()
 	start := time.Date(2024, 9, 10, 0, 30, 0, 0, time.FixedZone("UTC+2", 2*60*60))
-	recording, err := nextRecordingPath(dir, "india", start)
+	recording, err := reserveRecordingPath(dir, "india", start)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,7 +29,7 @@ func TestCompletedRecordingKeepsItsNumberAfterTransfer(t *testing.T) {
 	if err := os.Remove(recording.final); err != nil {
 		t.Fatal(err)
 	}
-	next, err := nextRecordingPath(dir, "india", start)
+	next, err := reserveRecordingPath(dir, "india", start)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +45,7 @@ func TestCompletedRecordingKeepsItsNumberAfterTransfer(t *testing.T) {
 	if err := os.Remove(next.final); err != nil {
 		t.Fatal(err)
 	}
-	third, err := nextRecordingPath(dir, "india", start)
+	third, err := reserveRecordingPath(dir, "india", start)
 	if err != nil || third.final != filepath.Join(dir, "india-2024-09-10-3.ts") {
 		t.Fatalf("third recording path = %q, error = %v", third.final, err)
 	}
@@ -67,7 +67,7 @@ func TestPrimeRecordingSequencePreservesExistingFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	next, err := nextRecordingPath(dir, "india", start)
+	next, err := reserveRecordingPath(dir, "india", start)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +82,7 @@ func TestInProgressFileReservesNameAfterCrash(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "india-2024-09-10.ts.part"), []byte("partial"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	next, err := nextRecordingPath(dir, "india", start)
+	next, err := reserveRecordingPath(dir, "india", start)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,21 +91,34 @@ func TestInProgressFileReservesNameAfterCrash(t *testing.T) {
 	}
 }
 
-func TestEmptyRecordingCanReuseFirstName(t *testing.T) {
-	dir := t.TempDir()
-	start := time.Date(2024, 9, 10, 0, 30, 0, 0, time.Local)
-	recording, err := nextRecordingPath(dir, "india", start)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(recording.part, nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if completed, err := completeRecording(recording); err != nil || completed {
-		t.Fatalf("empty recording completed = %v, error = %v", completed, err)
-	}
-	next, err := nextRecordingPath(dir, "india", start)
-	if err != nil || next.final != recording.final {
-		t.Fatalf("empty recording path changed to %q: %v", next.final, err)
+func TestFailedRecordingKeepsItsReservedName(t *testing.T) {
+	for _, emptyPart := range []bool{false, true} {
+		label := "capture never created media"
+		if emptyPart {
+			label = "capture created empty media"
+		}
+		t.Run(label, func(t *testing.T) {
+			dir := t.TempDir()
+			start := time.Date(2024, 9, 10, 0, 30, 0, 0, time.Local)
+			first, err := reserveRecordingPath(dir, "india", start)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if emptyPart {
+				if err := os.WriteFile(first.part, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if completed, err := completeRecording(first); err != nil || completed {
+				t.Fatalf("failed recording completed = %v, error = %v", completed, err)
+			}
+			if _, err := os.Stat(first.part); !os.IsNotExist(err) {
+				t.Fatalf("failed capture left an in-progress file: %v", err)
+			}
+			next, err := reserveRecordingPath(dir, "india", start)
+			if err != nil || next.final != filepath.Join(dir, "india-2024-09-10-2.ts") {
+				t.Fatalf("retry path = %q, error = %v", next.final, err)
+			}
+		})
 	}
 }

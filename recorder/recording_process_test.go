@@ -33,7 +33,7 @@ func TestRecordingCommandStopsAndPreservesCapturedMedia(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			recording, err := nextRecordingPath(t.TempDir(), "test", time.Now())
+			recording, err := reserveRecordingPath(t.TempDir(), "test", time.Now())
 			if err != nil {
 				t.Fatal(err)
 			}
