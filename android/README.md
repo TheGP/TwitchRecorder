@@ -6,7 +6,7 @@ A native Android 8+ player for the Google Drive archive. The phone never polls t
 
 [Browse Android releases](https://github.com/TheGP/TwitchRecorder/releases?q=android-v)
 
-[Download TwitchListener.apk (0.7)](https://github.com/TheGP/TwitchRecorder/releases/download/android-v0.7/TwitchListener.apk) on the phone and open it. If prompted, allow the browser to install the app. Future GitHub releases use the same signing certificate and can update this installation in place.
+[Download TwitchListener.apk (0.8)](https://github.com/TheGP/TwitchRecorder/releases/download/android-v0.8/TwitchListener.apk) on the phone and open it. If prompted, allow the browser to install the app. Future GitHub releases use the same signing certificate and can update this installation in place.
 
 **Switching from a local debug APK** requires uninstalling the debug app first. That deletes offline copies, watched history and favorites. Check that your recordings are available in Drive before switching. Uninstalling does not remove Drive files.
 
@@ -46,4 +46,4 @@ The workflow checks that the commit is on `master` and the version code exceeds 
 
 Within 30 days of the original run, retry failed jobs or rerun all jobs if the artifact is missing. After 30 days, start a new run from the original release tag, for example `gh workflow run android-release.yml --ref android-v0.8 --raw-field publish=true`. If the tag is missing, push it at the original commit to trigger a fresh build.
 
-The `android-release` environment accepts only `master` and `android-v*` tags. The repository owner must approve the environment in GitHub Actions before signing, including for a test run. It holds the signing secrets `ANDROID_KEYSTORE_BASE64` (PKCS12, alias `listener`) and `ANDROID_KEYSTORE_PASSWORD`. Keep a secure backup of the original signing key and password outside the repository.
+The `android-release` environment accepts only `master` and `android-v*` tags. Signing runs automatically for eligible builds. It holds the signing secrets `ANDROID_KEYSTORE_BASE64` (PKCS12, alias `listener`) and `ANDROID_KEYSTORE_PASSWORD`. Keep a secure backup of the original signing key and password outside the repository.
