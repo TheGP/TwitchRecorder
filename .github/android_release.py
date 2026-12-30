@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 
-VERSION_LINE = re.compile(r"^Android versionCode:[^\n]*", re.M)
+VERSION_LINE = re.compile(r"^Android versionCode:[ \t]*([0-9]+)[ \t]*\r?$", re.M)
 
 
 def draft_notes(body, code):
@@ -21,10 +21,10 @@ def published_code(release):
         return 7  # First release predates version metadata.
     if len(lines) != 1:
         raise ValueError(f"Missing or ambiguous versionCode for {release['tag_name']}")
-    code = lines[0].split(":", 1)[1].strip()
-    if not re.fullmatch(r"[0-9]+", code) or int(code) < 1:
+    code = int(lines[0])
+    if code < 1 or (release["tag_name"] == "android-v0.7" and code != 7):
         raise ValueError(f"Invalid versionCode for {release['tag_name']}")
-    return int(code)
+    return code
 
 
 def check_release(version, code, commit, releases, target):

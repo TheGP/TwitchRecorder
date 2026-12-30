@@ -2,7 +2,7 @@ import unittest
 
 from unittest.mock import patch
 
-from android_release import check_release, draft_notes, validate
+from android_release import check_release, draft_notes, published_code, validate
 
 
 class ReleaseTest(unittest.TestCase):
@@ -60,3 +60,17 @@ class ReleaseTest(unittest.TestCase):
             self.assertFalse(validate(apk, "owner/repo", "head"))
             with self.assertRaisesRegex(ValueError, "another commit"):
                 validate(apk, "owner/repo", "object")
+
+    def test_descriptive_version_lines_survive_draft_and_publication(self):
+        text = "Android versionCode: fixed display in settings\nAndroid versionCode: 7 was skipped"
+        notes = draft_notes(text + "\r\nAndroid versionCode: 7\r\n", 8)
+        self.assertEqual(text + "\n\nAndroid versionCode: 8\n", notes)
+        self.assertEqual(8, published_code({"tag_name": "android-v0.8", "body": notes}))
+
+    def test_legacy_release_rejects_conflicting_metadata(self):
+        release = {"tag_name": "android-v0.7", "draft": False}
+        self.assertEqual(7, published_code(release))
+        self.assertEqual(7, published_code(dict(release, body="Android versionCode: 7")))
+        for code in (5, 9):
+            with self.subTest(code=code), self.assertRaises(ValueError):
+                published_code(dict(release, body=f"Android versionCode: {code}"))
