@@ -15,17 +15,17 @@ import androidx.media3.session.MediaSessionService
 @androidx.media3.common.util.UnstableApi
 class PlaybackService : MediaSessionService(), Player.Listener {
     private lateinit var session: MediaSession
-    private val prefs by lazy { getSharedPreferences("library", MODE_PRIVATE) }
     private val handler = Handler(Looper.getMainLooper())
     private val checkpoint = object : Runnable {
         override fun run() {
-            save()
+            save(checkpoint = true)
             handler.postDelayed(this, 10000)
         }
     }
 
     override fun onCreate() {
         super.onCreate()
+        History.init(this)
         val sources = DefaultDataSource.Factory(this)
         val source = DataSource.Factory {
             val delegate = sources.createDataSource()
@@ -57,11 +57,11 @@ class PlaybackService : MediaSessionService(), Player.Listener {
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo) = session
 
-    private fun save() {
+    private fun save(checkpoint: Boolean = false) {
         val p = session.player
         val id = p.currentMediaItem?.mediaId ?: return
         if (p.playbackState == Player.STATE_READY && p.currentPosition > 0)
-            prefs.edit().putLong("position:$id", p.currentPosition).apply()
+            History.set(id, "p", p.currentPosition.toString(), checkpoint)
     }
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -72,13 +72,14 @@ class PlaybackService : MediaSessionService(), Player.Listener {
     override fun onPlaybackStateChanged(state: Int) {
         if (state == Player.STATE_ENDED) {
             val id = session.player.currentMediaItem?.mediaId ?: return
-            prefs.edit().putBoolean("watched:$id", true).remove("position:$id").apply()
+            History.set(id, "w", "1")
+            History.set(id, "p", "0")
         }
     }
 
     override fun onDestroy() {
         handler.removeCallbacks(checkpoint)
-        save()
+        if (session.player.isPlaying) save()
         session.player.removeListener(this)
         session.player.release()
         session.release()

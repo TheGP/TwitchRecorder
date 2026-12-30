@@ -8,8 +8,8 @@ android {
     defaultConfig {
         minSdk 26
         targetSdk 36
-        versionCode 8
-        versionName '0.8'
+        versionCode 9
+        versionName '0.9'
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
@@ -23,5 +23,6 @@ dependencies {
     implementation 'androidx.media3:media3-session:1.6.1'
     implementation 'androidx.media3:media3-ui:1.6.1'
     implementation 'com.google.android.gms:play-services-auth:21.3.0'
+    testImplementation 'org.json:json:20240303'
     testImplementation 'junit:junit:4.13.2'
 }

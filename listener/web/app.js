@@ -303,6 +303,17 @@ async function loadLibrary(favorites) {
       }
     }
     view.recordings = result.recordings;
+    // A phone may have advanced (or reset) a recording left paused here.
+    // Never jump an active stream or race a seek or an outstanding save.
+    const current = view.recordings.find(file => file.name === view.current);
+    const stamp = current?.progress_stamp;
+    const state = progressSaves.get(view.current);
+    if (stamp?.client === "drive" && state && stamp.revision > state.revision && !state.pending &&
+        view.media?.paused && !view.info?.live && !view.playing && !view.loading && !view.seeking) {
+      state.revision = stamp.revision;
+      state.conflict = false;
+      void playAt(current.progress ?? 0, false, false);
+    }
     view.archiveUnavailable = Boolean(result.archive_unavailable);
     el.folder.textContent = result.folder;
     el.folder.title = result.folder;

@@ -17,7 +17,7 @@ object Drive {
     const val API = "https://www.googleapis.com/drive/v3/files"
     const val SCOPE = "https://www.googleapis.com/auth/drive.readonly"
     val auth = DriveAuth()
-    fun authorization() = AuthorizationRequest.builder().setRequestedScopes(listOf(Scope(SCOPE))).build()
+    fun authorization() = AuthorizationRequest.builder().setRequestedScopes(listOf(Scope(SCOPE), Scope("https://www.googleapis.com/auth/drive.file"))).build()
 
     // Called only from a network worker. Interactive consent stays in the activity.
     fun renew(context: Context, expired: String?): String {
@@ -55,7 +55,7 @@ object Drive {
         }
     }
 
-    private fun list(context: Context, query: String): List<JSONObject> {
+    internal fun list(context: Context, query: String): List<JSONObject> {
         val items = mutableListOf<JSONObject>()
         var page = ""
         do {
@@ -75,12 +75,51 @@ object Drive {
         return items
     }
 
-    fun recordings(context: Context): List<Recording> {
+    fun folder(context: Context): String {
         val folders = list(context, "name = 'TwitchRecorder' and mimeType = 'application/vnd.google-apps.folder' and 'root' in parents")
         check(folders.size == 1) { "Expected one TwitchRecorder folder directly in My Drive. Check the folder name and account." }
-        return list(context, "'${folders.single().getString("id")}' in parents")
-            .filter { it.getString("name").endsWith(".ts", true) && it.optLong("size") > 0 }
+        return folders.single().getString("id")
+    }
+
+    fun recordings(context: Context, folder: String): List<Recording> {
+        val files = list(context, "'$folder' in parents")
+        val chats = files.filter { it.getString("name").endsWith(".chat.jsonl") }
+            .associate { it.getString("name").removeSuffix(".chat.jsonl") to it.getString("id") }
+        return files.filter { it.getString("name").endsWith(".ts", true) && it.optLong("size") > 0 }
             .sortedByDescending { it.getString("modifiedTime") }
-            .map { Recording(it.getString("name"), "$API/${it.getString("id")}?alt=media", it.getLong("size"), it.optString("md5Checksum")) }
+            .map {
+                val name = it.getString("name")
+                Recording(name, "$API/${it.getString("id")}?alt=media", it.getLong("size"),
+                    it.optString("md5Checksum"), chatId = chats[name.dropLast(3)].orEmpty())
+            }
+    }
+
+    // A sync pass is bound to the authorization that listed the archive folder.
+    // If it changed mid-request, recheck the folder on the next pass before writing.
+    fun uploadHistory(access: String, name: String, id: String?, data: ByteArray) {
+        check(access === auth.token)
+        val boundary = "listener-" + java.util.UUID.randomUUID()
+        val endpoint = "https://www.googleapis.com/upload/drive/v3/files"
+        val url = if (id == null) "$endpoint?uploadType=multipart" else "$endpoint/${Uri.encode(id)}?uploadType=media"
+        val conn = URL(url).openConnection() as HttpURLConnection
+        try {
+            conn.connectTimeout = 15000
+            conn.readTimeout = 30000
+            conn.instanceFollowRedirects = false
+            conn.doOutput = true
+            conn.requestMethod = if (id == null) "POST" else "PATCH"
+            conn.setRequestProperty("Authorization", "Bearer $access")
+            conn.setRequestProperty("Content-Type", if (id == null) "multipart/related; boundary=$boundary" else "application/json")
+            conn.outputStream.use { out ->
+                if (id != null) out.write(data) else {
+                    val meta = JSONObject().put("name", name).put("mimeType", "application/json")
+                    out.write("--$boundary\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n$meta\r\n".toByteArray())
+                    out.write("--$boundary\r\nContent-Type: application/json\r\n\r\n".toByteArray())
+                    out.write(data)
+                    out.write("\r\n--$boundary--\r\n".toByteArray())
+                }
+            }
+            if (conn.responseCode !in 200..299) throw IOException("History upload failed (${conn.responseCode})")
+        } finally { conn.disconnect() }
     }
 }

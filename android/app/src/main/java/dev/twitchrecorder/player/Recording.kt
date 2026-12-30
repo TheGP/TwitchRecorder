@@ -9,7 +9,7 @@ import java.security.MessageDigest
 private fun String.digestKey() = MessageDigest.getInstance("SHA-256").digest(toByteArray())
     .joinToString("") { "%02x".format(it) }
 
-data class Recording(val name: String, val source: String, val size: Long, val md5: String = "", val modified: Long = 0) {
+data class Recording(val name: String, val source: String, val size: Long, val md5: String = "", val modified: Long = 0, val chatId: String = "") {
     val key = source.digestKey()
     val title get() = name.substringBeforeLast('.').replace('_', ' ')
     val revision get() = "$size:" + md5.ifBlank { modified.toString() }

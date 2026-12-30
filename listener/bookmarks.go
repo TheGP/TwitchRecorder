@@ -180,5 +180,9 @@ func (s *watchedStore) changeBookmark(name string, item bookmark, remove bool) e
 	}
 	next := s.data
 	next.Bookmarks = bookmarks
-	return s.save(next)
+	value := ""
+	if !remove {
+		value = historyMillis(item.Seconds) + ":" + item.Label
+	}
+	return s.saveChanges(next, map[string]string{name + "|b" + item.ID: value})
 }

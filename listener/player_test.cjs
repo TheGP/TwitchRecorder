@@ -824,3 +824,20 @@ test("removing a local copy cancels pending playback restoration", async () => {
   assert.equal(run("view.current"), null);
   assert.equal(JSON.parse(storage.get(key)).name, null);
 });
+
+test("Drive progress refresh updates paused playback without interrupting a playing stream", async () => {
+  const {run, recording, requests} = await player();
+  recording.progress_stamp = {client: "drive", revision: 1, sequence: 1};
+  recording.progress = 65;
+  await run("refresh()");
+  assert.equal(run("currentPosition()"), 65);
+  assert.equal(run("view.playing"), false);
+  assert.equal(run("progressSaves.get(view.current).revision"), 1);
+  await run("view.media.play()");
+  recording.progress_stamp.revision++;
+  delete recording.progress;
+  await run("refresh()");
+  assert.equal(run("currentPosition()"), 65);
+  assert.equal(run("view.playing"), true);
+  assert.equal(requests.some(r => r.url === "/api/progress"), false);
+});

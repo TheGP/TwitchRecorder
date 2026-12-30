@@ -105,6 +105,8 @@ var imageTag = regexp.MustCompile(`(?i)<meta\b[^>]*\b(?:property|name)=["'](?:og
 var imageContent = regexp.MustCompile(`(?i)\bcontent=["']([^"']+)["']`)
 
 type watchedFile struct {
+	HistoryID      string                   `json:"history_id,omitempty"`
+	History        map[string]historyEntry  `json:"history,omitempty"`
 	ArchiveBatch   string                   `json:"archive_batch,omitempty"`
 	Watched        map[string]bool          `json:"watched"`
 	Progress       map[string]float64       `json:"progress,omitempty"`
@@ -257,6 +259,9 @@ func run(configPath string) error {
 		defer serverApp.archive.stopFormats(2 * time.Second)
 		defer serverApp.archive.server.stop()
 		go serverApp.archiveLoop(ctx)
+		if remote, folder, _ := strings.Cut(serverApp.archive.folder, ":"); folder == "TwitchRecorder" {
+			go serverApp.historyLoop(ctx, remote+":")
+		}
 	}
 	serverErrors := make(chan error, len(listeners))
 	for i, listener := range listeners {
@@ -1124,7 +1129,7 @@ func (s *watchedStore) setFavorite(name string, favorite bool) error {
 	}
 	next := s.data
 	next.Favorites = favorites
-	return s.save(next)
+	return s.saveChanges(next, map[string]string{name + "|f": historyFlag(favorite)})
 }
 
 func (s *watchedStore) isWatched(name string) bool {
@@ -1145,7 +1150,9 @@ func (s *watchedStore) set(names []string, watched bool) error {
 	for name, value := range s.data.Watched {
 		next[name] = value
 	}
+	changes := make(map[string]string, len(names))
 	for _, name := range names {
+		changes[name+"|w"] = historyFlag(watched)
 		if watched {
 			next[name] = true
 		} else {
@@ -1154,7 +1161,7 @@ func (s *watchedStore) set(names []string, watched bool) error {
 	}
 	state := s.data
 	state.Watched = next
-	return s.save(state)
+	return s.saveChanges(state, changes)
 }
 
 func (s *watchedStore) setProgress(name string, seconds float64, stamp progressStamp) (progressStamp, error) {
@@ -1181,7 +1188,7 @@ func (s *watchedStore) setProgress(name string, seconds float64, stamp progressS
 	next.ProgressStamps = maps.Clone(s.data.ProgressStamps)
 	stamp.Revision = current.Revision + 1
 	next.ProgressStamps[name] = stamp
-	return stamp, s.save(next)
+	return stamp, s.saveChanges(next, map[string]string{name + "|p": historyMillis(seconds)})
 }
 
 func (s *watchedStore) remove(name string) error {
@@ -1212,7 +1219,11 @@ func (s *watchedStore) remove(name string) error {
 	next.Watched, next.Progress, next.Bookmarks = checked, progress, bookmarks
 	next.ProgressStamps = maps.Clone(s.data.ProgressStamps)
 	delete(next.ProgressStamps, name)
-	return s.save(next)
+	changes := map[string]string{name + "|p": "0", name + "|w": "0"}
+	for _, item := range s.data.Bookmarks[name] {
+		changes[name+"|b"+item.ID] = ""
+	}
+	return s.saveChanges(next, changes)
 }
 
 // save is called with the store mutex held.

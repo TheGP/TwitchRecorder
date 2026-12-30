@@ -1,6 +1,6 @@
 # TwitchRecorder
 
-[Download Twitch Listener 0.8 for Android](https://github.com/TheGP/TwitchRecorder/releases/download/android-v0.8/TwitchListener.apk) · [Setup and upgrade instructions](android/README.md)
+[Download Twitch Listener 0.9 for Android](https://github.com/TheGP/TwitchRecorder/releases/download/android-v0.9/TwitchListener.apk) · [Setup and upgrade instructions](android/README.md)
 
 One repository with four independent parts:
 
@@ -61,6 +61,8 @@ Install rclone on the computer running the listener and authorize a private Goog
 Set `archive_evict` to `true` to reclaim local space automatically. The listener keeps the last seven days of recordings and enough of the newest older recordings to retain at least 10 GB locally when the library is that large. It also keeps favorites. Each pass prioritizes watched recordings, then older recordings. The first pass moves up to 10 GB of eligible media. Subsequent passes can move a larger recording on its own. Automatic moves and **Remove local copy** require playable media on Drive and matching checksums for the media and any local chat sidecar. Watched status, progress, favorites, and bookmarks stay with the original library entry.
 
 ### Drive playback
+
+With a Google Drive remote pointing at `TwitchRecorder` in My Drive, the listener automatically syncs playback positions, watched flags, favorites and bookmarks about every 30 seconds. Each installation writes one private history snapshot named `TwitchListener-v1-*.json` in My Drive. Keep the same Drive account configured. Changing the remote account can copy local history to that account. Update each desktop listener separately. The phone can play and save changes while the desktop is off.
 
 The listener starts a private, read-only `rclone serve http` process on a random loopback port when needed. A catalog change starts a new process on demand while existing streams finish on the previous one. Shutdown waits up to two seconds for the processes to exit.
 

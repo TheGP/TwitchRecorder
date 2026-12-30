@@ -1,0 +1,28 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent" android:layout_height="wrap_content"
+    android:layout_gravity="bottom" android:background="#D9182631"
+    android:layoutDirection="ltr" android:orientation="vertical">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="48dp"
+        android:gravity="center_vertical" android:paddingStart="8dp">
+        <TextView android:id="@id/exo_position" style="@style/ExoStyledControls.TimeText.Position" />
+        <androidx.media3.ui.DefaultTimeBar android:id="@id/exo_progress"
+            android:layout_width="0dp" android:layout_height="match_parent"
+            android:layout_weight="1" app:played_color="#86E7CA" app:scrubber_color="#86E7CA" />
+        <TextView android:id="@id/exo_duration" style="@style/ExoStyledControls.TimeText.Duration" />
+        <ImageButton android:id="@id/exo_settings" style="@style/ExoStyledControls.Button.Bottom.Settings" />
+        <ImageButton android:id="@id/exo_fullscreen" style="@style/ExoStyledControls.Button.Bottom.FullScreen" />
+    </LinearLayout>
+    <LinearLayout android:layout_width="match_parent" android:layout_height="52dp"
+        android:gravity="center_vertical">
+        <ImageButton android:id="@+id/previous_recording" style="@style/ExoStyledControls.Button.Center.Previous"
+            android:layout_width="0dp" android:layout_weight="1" android:layout_height="match_parent" />
+        <include layout="@layout/exo_player_control_rewind_button" />
+        <ImageButton android:id="@id/exo_play_pause" style="@style/ExoStyledControls.Button.Center.PlayPause"
+            android:layout_width="0dp" android:layout_weight="1" android:layout_height="match_parent"
+            android:tint="#86E7CA" />
+        <include layout="@layout/exo_player_control_ffwd_button" />
+        <ImageButton android:id="@+id/next_recording" style="@style/ExoStyledControls.Button.Center.Next"
+            android:layout_width="0dp" android:layout_weight="1" android:layout_height="match_parent" />
+    </LinearLayout>
+</LinearLayout>
