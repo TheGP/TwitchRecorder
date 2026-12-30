@@ -1,0 +1,48 @@
+name: Android release
+
+on:
+  push:
+    tags: ['android-v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Test and build release
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          ./gradlew --no-daemon :app:testReleaseUnitTest :app:lintRelease :app:assembleRelease
+          version=$(jq -r '.elements[0].versionName' app/build/outputs/apk/release/output-metadata.json)
+          test "$GITHUB_REF_NAME" = "android-v$version"
+      - name: Sign and verify APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          umask 077
+          key="$RUNNER_TEMP/listener.p12"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$key"
+          signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          "$signer" sign --ks "$key" --ks-pass env:KEYSTORE_PASSWORD --ks-key-alias listener \
+            --out TwitchListener.apk app/build/outputs/apk/release/app-release-unsigned.apk
+          "$signer" verify --print-certs TwitchListener.apk
+          sha256sum TwitchListener.apk > TwitchListener.apk.sha256
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Twitch Listener for Android ${GITHUB_REF_NAME#android-v}" \
+            --notes "Download **TwitchListener.apk** on Android 8 or later. [Setup and upgrade instructions](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/android/README.md)." \
+            TwitchListener.apk TwitchListener.apk.sha256

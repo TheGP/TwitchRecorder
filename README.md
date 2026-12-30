@@ -1,7 +1,10 @@
 # TwitchRecorder
 
-One repository with three independent parts:
+[Download Twitch Listener for Android](https://github.com/TheGP/TwitchRecorder/releases/latest/download/TwitchListener.apk) · [Setup and upgrade instructions](android/README.md)
 
+One repository with four independent parts:
+
+- `android/` — Android 8+ player for Google Drive recordings with optional offline playback.
 - `recorder/` — Go app that checks Twitch and records live channels on the Linux server.
 - `transfer/` — Windows/macOS task that copies completed recordings to a local folder.
 - `listener/` — local Windows/macOS web app for playing files and tracking watched status.
