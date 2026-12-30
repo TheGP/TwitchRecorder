@@ -1,6 +1,12 @@
 name: Android release
 
 on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a new release using the version in app/build.gradle
+        type: boolean
+        default: false
   push:
     tags: ['android-v*']
 
@@ -9,6 +15,7 @@ permissions:
 
 jobs:
   release:
+    if: github.ref_type == 'tag' || github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
@@ -23,7 +30,10 @@ jobs:
           export JAVA_HOME="$JAVA_HOME_17_X64"
           ./gradlew --no-daemon :app:testReleaseUnitTest :app:lintRelease :app:assembleRelease
           version=$(jq -r '.elements[0].versionName' app/build/outputs/apk/release/output-metadata.json)
-          test "$GITHUB_REF_NAME" = "android-v$version"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$GITHUB_REF_NAME" = "android-v$version"
+          fi
+          echo "RELEASE_TAG=android-v$version" >> "$GITHUB_ENV"
       - name: Sign and verify APK
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -36,13 +46,19 @@ jobs:
           signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
           "$signer" sign --ks "$key" --ks-pass env:KEYSTORE_PASSWORD --ks-key-alias listener \
             --out TwitchListener.apk app/build/outputs/apk/release/app-release-unsigned.apk
-          "$signer" verify --print-certs TwitchListener.apk
+          "$signer" verify --print-certs TwitchListener.apk > "$RUNNER_TEMP/cert.txt"
+          grep -F "SHA-256 digest: 2ab2c60d9b7f25d86cd04f155eddc8b92f596245afa4fc229589eb465a0a2093" "$RUNNER_TEMP/cert.txt"
           sha256sum TwitchListener.apk > TwitchListener.apk.sha256
       - name: Publish GitHub release
+        if: github.event_name == 'push' || inputs.publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Twitch Listener for Android ${GITHUB_REF_NAME#android-v}" \
-            --notes "Download **TwitchListener.apk** on Android 8 or later. [Setup and upgrade instructions](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/android/README.md)." \
+          if [[ "$GITHUB_REF_TYPE" == branch ]] && git ls-remote --exit-code --tags "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$RELEASE_TAG"; then
+            echo "Tag already exists. Increment the app version first."
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Twitch Listener for Android ${RELEASE_TAG#android-v}" \
+            --notes "Download **TwitchListener.apk** on Android 8 or later. [Setup and upgrade instructions](https://github.com/$GITHUB_REPOSITORY/blob/$RELEASE_TAG/android/README.md)." \
             TwitchListener.apk TwitchListener.apk.sha256

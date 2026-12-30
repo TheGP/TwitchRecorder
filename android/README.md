@@ -36,4 +36,6 @@ The test APK is in `app/build/outputs/apk/debug/app-debug.apk`. Keep the same si
 
 Increment both version fields in `android/app/build.gradle`, commit and push the changes, then push a tag matching the version name, for example `git tag android-v0.8 && git push origin android-v0.8`. GitHub Actions runs release tests and lint, checks the tag against the APK version, signs the APK and publishes it with a SHA-256 checksum.
 
+You can also open [Android release](https://github.com/TheGP/TwitchRecorder/actions/workflows/android-release.yml) and choose **Run workflow** on `master`. Leave **Publish** unchecked to test the build and signature. Check it to publish a new version directly from `master`.
+
 The workflow uses the encrypted repository secrets `ANDROID_KEYSTORE_BASE64` (PKCS12, alias `listener`) and `ANDROID_KEYSTORE_PASSWORD`. Keep a secure backup of the original signing key and password outside the repository.
