@@ -77,7 +77,7 @@ object Drive {
 
     fun recordings(context: Context): List<Recording> {
         val folders = list(context, "name = 'TwitchRecorder' and mimeType = 'application/vnd.google-apps.folder' and 'root' in parents")
-        check(folders.size == 1) { "Expected one TwitchRecorder folder in My Drive. Use Pick files instead." }
+        check(folders.size == 1) { "Expected one TwitchRecorder folder directly in My Drive. Check the folder name and account." }
         return list(context, "'${folders.single().getString("id")}' in parents")
             .filter { it.getString("name").endsWith(".ts", true) && it.optLong("size") > 0 }
             .sortedByDescending { it.getString("modifiedTime") }

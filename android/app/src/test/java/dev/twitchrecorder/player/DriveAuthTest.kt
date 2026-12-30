@@ -11,6 +11,18 @@ import java.util.concurrent.atomic.AtomicInteger
 class DriveAuthTest {
     private val auth = DriveAuth().apply { token = "expired" }
 
+    @Test fun authorizationErrorsProvideSpecificNextSteps() {
+        assertTrue(driveAuthMessage(10, "fallback").contains("OAuth client"))
+        assertTrue(driveAuthMessage(7, "fallback").contains("internet"))
+        assertTrue(driveAuthMessage(16, "fallback").contains("cancelled"))
+        assertTrue(driveAuthMessage(5, "fallback").contains("account"))
+    }
+
+    @Test fun unknownGoogleErrorsKeepTheCodeAndFailureStage() {
+        assertEquals("Google error 42. Consent failed", driveAuthMessage(42, "Consent failed"))
+        assertEquals("No token", driveAuthMessage(null, "No token"))
+    }
+
     @Test fun retriesOnceAndClearsRejectedToken() {
         val attempts = mutableListOf<String>()
         assertThrows(Unauthorized::class.java) {

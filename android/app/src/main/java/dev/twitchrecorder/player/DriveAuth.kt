@@ -1,5 +1,6 @@
 package dev.twitchrecorder.player
 
+import com.google.android.gms.common.api.CommonStatusCodes
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicReference
 
@@ -36,4 +37,18 @@ class DriveAuth {
             }
         }
     }
+}
+
+internal fun driveAuthMessage(status: Int?, fallback: String): String {
+    if (status == null) return fallback
+    val detail = when (status) {
+        CommonStatusCodes.DEVELOPER_ERROR ->
+            "Check the Android OAuth client in Google Cloud. Its package and signing SHA-1 must match this build."
+        CommonStatusCodes.NETWORK_ERROR -> "Check your internet connection and try again."
+        CommonStatusCodes.CANCELED -> "Google authorization was cancelled or interrupted."
+        CommonStatusCodes.INVALID_ACCOUNT -> "Choose an account signed in on this device."
+        CommonStatusCodes.SIGN_IN_REQUIRED -> "Sign in to Google on this device and retry."
+        else -> fallback
+    }
+    return "Google error $status. $detail"
 }

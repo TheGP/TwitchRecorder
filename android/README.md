@@ -13,14 +13,16 @@ A native Android 8+ player for the Google Drive archive. The phone never polls t
 ## Use the APK
 
 1. Install Google Drive and sign in on the phone.
-2. In Listener, tap **Pick files**. Open the file picker's side menu and choose your Google Drive account, then **My Drive → TwitchRecorder**. Select one or more recordings. Pick the media, not the chat sidecars.
+2. Tap **Connect Drive** and grant read-only access. Listener lists completed recordings in **My Drive → TwitchRecorder** automatically. The release needs the [Android OAuth registration](#automatic-folder-listing) below.
 3. Tap a title to play, or tap **↓** for a private offline copy. The Drive app may cache streamed files. Android waits for a network connection. If retries run out, tap **↓** again to reuse the partial download. The app can remove inactive partial files after seven days. Transfers can resume after rotation or process restarts when Drive supplies a stable revision and supports seeking. Otherwise they restart from the beginning. Google may require you to reconnect. **−** removes only the offline copy. Uninstalling clears offline copies and local history.
 4. Refresh with **Connect Drive**, or select a picked file again, to detect changes. While **Verifying…** is shown, the download button is disabled. **Update available** means the saved copy differs from the latest known metadata. Tap **↓** to replace it or hold **↓** to remove it. The picker can only detect changes to size and available modification time. Older offline copies without a verifiable checksum are kept but require a fresh download before offline playback.
 5. Previous and Next skip watched items in the filtered list. Playback and media controls continue when the screen locks. Media format support and seeking depend on the Android device and source.
 
-## Optional folder listing
+## Automatic folder listing
 
 **Connect Drive** uses Google Play services authorization. Enable the Google Drive API and register an Android OAuth client in your Google Cloud project for package `dev.twitchrecorder.player` with the GitHub release certificate SHA-1 `9B:9F:6E:C3:4B:32:E4:A3:C5:19:E7:D1:67:BF:68:91:E7:F0:A1:DF` (for a local debug build use `./gradlew :app:signingReport`). Configure the consent screen for the Drive read-only scope and add your account as a test user if required. No client secret or desktop refresh token belongs in this project.
+
+If account selection returns an error, record the Google error number. Error 10 indicates an app configuration problem. Check the Android client above and make sure the chosen account is allowed by the OAuth consent screen. Error 7 indicates a network issue. **Pick files** works independently of this registration.
 
 Connect Drive lists completed .ts files in the single TwitchRecorder folder under My Drive. Tap it again to refresh the listing or renew access. This mode requests read-only access to all Drive files. Pick files only grants access to your selected documents and needs no OAuth project. The two modes use different identifiers, so selecting the same file through both may show it twice.
 

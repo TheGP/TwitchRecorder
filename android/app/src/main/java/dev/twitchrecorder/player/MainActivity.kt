@@ -19,6 +19,7 @@ import androidx.media3.session.SessionToken
 import androidx.media3.ui.PlayerView
 import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.ApiException
 import org.json.JSONArray
 import java.util.concurrent.Executors
 
@@ -154,7 +155,7 @@ class MainActivity : Activity(), Player.Listener {
                 if (isDestroyed) return@runOnUiThread
                 items.forEach { library[it.key] = it }
                 loaded = true
-                notice(if (library.isEmpty()) "Open Pick files and select recordings in Google Drive → TwitchRecorder. Tap ↓ to save one offline." else "")
+                notice(if (library.isEmpty()) "Tap Connect Drive to load recordings from My Drive → TwitchRecorder." else "")
                 Downloads.initialize(applicationContext, items)
                 Downloads.observe(downloadListener)
                 downloadListener(true)
@@ -308,7 +309,7 @@ class MainActivity : Activity(), Player.Listener {
         val data = JSONArray()
         library.values.forEach { data.put(JSONArray(listOf(it.name,it.source,it.size,it.md5,it.modified))) }
         prefs.edit().putString("items",data.toString()).apply()
-        notice(if (files.isEmpty()) "No recordings found. Choose files in Google Drive." else "")
+        notice(if (files.isEmpty()) "No completed .ts recordings found in My Drive → TwitchRecorder." else "")
         render()
     }
 
@@ -362,20 +363,29 @@ class MainActivity : Activity(), Player.Listener {
                 if (result.hasResolution()) {
                     awaitingConsent = true
                     runCatching { startIntentSenderForResult(result.pendingIntent!!.intentSender,2,null,0,0,0) }
-                        .onFailure { authFailed() }
+                        .onFailure { authFailed("Could not open Google consent. Check Google Play services.", it) }
                 } else authorized(result)
-            }.addOnFailureListener(this) { authFailed() }
+            }.addOnFailureListener(this) { authFailed("Google could not start Drive authorization.", it) }
+            .addOnCanceledListener(this) { authFailed("Google authorization was interrupted.") }
     }
 
-    private fun authFailed() {
+    private fun authFailed(reason: String, error: Throwable? = null) {
+        val retry = pendingAction ?: "sync"
         pendingAction = null
         authorizing = false
         awaitingConsent = false
-        notice("Could not connect. Use Pick files with Google Drive, or check the Android OAuth registration.")
+        if (isFinishing || isDestroyed) return
+        val message = driveAuthMessage((error as? ApiException)?.statusCode, reason)
+        notice(message)
+        AlertDialog.Builder(this).setTitle("Drive access unavailable")
+            .setMessage(message)
+            .setPositiveButton("Retry") { _, _ -> connect(retry) }
+            .setNegativeButton("Close", null).show()
     }
 
     private fun authorized(result: AuthorizationResult) {
-        Drive.auth.token = result.accessToken ?: return authFailed()
+        Drive.auth.token = result.accessToken?.takeIf { it.isNotBlank() }
+            ?: return authFailed("Google returned no Drive access token. Check the app’s OAuth access for this account.")
         continueAuthorization()
     }
 
@@ -406,9 +416,17 @@ class MainActivity : Activity(), Player.Listener {
         super.onActivityResult(code,result,data)
         if (code == 2) {
             awaitingConsent = false
-            if (result != RESULT_OK || data == null) return authFailed()
-            runCatching { authorized(Identity.getAuthorizationClient(this).getAuthorizationResultFromIntent(data)) }
-                .onFailure { authFailed() }
+            if (data == null) {
+                if (result == RESULT_CANCELED) {
+                    pendingAction = null
+                    return notice("Google returned without granting access. Tap Connect Drive to retry.")
+                }
+                return authFailed("Google returned no authorization data.")
+            }
+            // Google can return a status in the intent even when the activity did not report success.
+            val response = runCatching { Identity.getAuthorizationClient(this).getAuthorizationResultFromIntent(data) }
+                .getOrElse { return authFailed("Google did not grant Drive access. Check OAuth registration and test users.", it) }
+            authorized(response)
         } else if (code == 1 && result == RESULT_OK && data != null) {
             val uris = data.clipData?.let { clips -> List(clips.itemCount) { clips.getItemAt(it).uri } }
                 ?: listOfNotNull(data.data)
