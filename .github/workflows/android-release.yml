@@ -19,8 +19,6 @@ jobs:
   build:
     if: startsWith(github.ref, 'refs/tags/android-v') || github.ref == 'refs/heads/master'
     environment: android-release
-    outputs:
-      tag: ${{ steps.version.outputs.tag }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
@@ -38,14 +36,13 @@ jobs:
           export JAVA_HOME="$JAVA_HOME_17_X64"
           ./gradlew --no-daemon :app:testReleaseUnitTest :app:lintRelease :app:assembleRelease
       - name: Validate release version and tag
-        id: version
         env:
           GH_TOKEN: ${{ github.token }}
           PUBLISH: ${{ github.event_name == 'push' || inputs.publish }}
         shell: bash
         run: |
-          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
-            python3 ../.github/android_release.py >> "$GITHUB_OUTPUT"
+          cp app/build/outputs/apk/release/output-metadata.json output-metadata.json
+          python3 ../.github/android_release.py output-metadata.json
       - name: Sign and verify APK
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -68,8 +65,9 @@ jobs:
           path: |
             android/TwitchListener.apk
             android/TwitchListener.apk.sha256
+            android/output-metadata.json
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 30
 
   publish:
     needs: build
@@ -78,29 +76,38 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: android-release
+      - name: Recheck current releases and tag on every publish attempt
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH: 'true'
+        run: |
+          sha256sum --check TwitchListener.apk.sha256
+          python3 .github/android_release.py output-metadata.json >> "$GITHUB_OUTPUT"
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          VERSION_CODE: ${{ steps.release.outputs.code }}
+          DRAFT: ${{ steps.release.outputs.draft }}
         shell: bash
         run: |
-          sha256sum --check TwitchListener.apk.sha256
-          export GH_REPO="$GITHUB_REPOSITORY"
-          refs=$(git ls-remote "https://github.com/$GH_REPO.git" "refs/tags/$RELEASE_TAG" "refs/tags/$RELEASE_TAG^{}")
-          target=$(awk 'END {print $1}' <<< "$refs")
-          [[ -z "$target" || "$target" == "$GITHUB_SHA" ]] || exit 1
-          draft=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
-            jq -r --arg tag "$RELEASE_TAG" '.[] | select(.tag_name == $tag) | if .draft then .target_commitish else error("Already published") end')
-          if [[ -n "$draft" ]]; then
-            [[ -n "$target" || "$draft" == "$GITHUB_SHA" ]] || exit 1
+          notes="Download **TwitchListener.apk** on Android 8 or later. [Setup and upgrade instructions](https://github.com/$GH_REPO/blob/$RELEASE_TAG/android/README.md).
+
+          Android versionCode: $VERSION_CODE"
+          if [[ "$DRAFT" == true ]]; then
             gh release upload "$RELEASE_TAG" TwitchListener.apk TwitchListener.apk.sha256 --clobber
-            gh release edit "$RELEASE_TAG" --draft=false
+            gh release edit "$RELEASE_TAG" --notes "$notes" --draft=false
           else
             gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" \
               --title "Twitch Listener for Android ${RELEASE_TAG#android-v}" \
-              --notes "Download **TwitchListener.apk** on Android 8 or later. [Setup and upgrade instructions](https://github.com/$GH_REPO/blob/$RELEASE_TAG/android/README.md)." \
-              TwitchListener.apk TwitchListener.apk.sha256
+              --notes "$notes" TwitchListener.apk TwitchListener.apk.sha256
           fi
