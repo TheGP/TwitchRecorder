@@ -1,6 +1,6 @@
 # TwitchRecorder
 
-[Download Twitch Listener for Android](https://github.com/TheGP/TwitchRecorder/releases/latest/download/TwitchListener.apk) · [Setup and upgrade instructions](android/README.md)
+[Download Twitch Listener 0.7 for Android](https://github.com/TheGP/TwitchRecorder/releases/download/android-v0.7/TwitchListener.apk) · [Setup and upgrade instructions](android/README.md)
 
 One repository with four independent parts:
 

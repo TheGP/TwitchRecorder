@@ -4,7 +4,9 @@ A native Android 8+ player for the Google Drive archive. The phone never polls t
 
 ## Install or update
 
-[Download TwitchListener.apk](https://github.com/TheGP/TwitchRecorder/releases/latest/download/TwitchListener.apk) on the phone and open it. If prompted, allow the browser to install the app. Future GitHub releases use the same signing certificate and can update this installation in place.
+[Browse Android releases](https://github.com/TheGP/TwitchRecorder/releases?q=android-v)
+
+[Download TwitchListener.apk (0.7)](https://github.com/TheGP/TwitchRecorder/releases/download/android-v0.7/TwitchListener.apk) on the phone and open it. If prompted, allow the browser to install the app. Future GitHub releases use the same signing certificate and can update this installation in place.
 
 **Switching from a local debug APK** requires uninstalling the debug app first. That deletes offline copies, watched history and favorites. Check that your recordings are available in Drive before switching. Uninstalling does not remove Drive files.
 
@@ -34,8 +36,10 @@ The test APK is in `app/build/outputs/apk/debug/app-debug.apk`. Keep the same si
 
 ## Publish a release
 
-Increment both version fields in `android/app/build.gradle`, commit and push the changes, then push a tag matching the version name, for example `git tag android-v0.8 && git push origin android-v0.8`. GitHub Actions runs release tests and lint, checks the tag against the APK version, signs the APK and publishes it with a SHA-256 checksum.
+Increment both version fields in `android/app/build.gradle`, update the versioned APK links in both READMEs, commit and push the changes, then push a tag matching the version name, for example `git tag android-v0.8 && git push origin android-v0.8`. GitHub Actions runs release tests and lint, checks the tag against the APK version, signs the APK and publishes it with a SHA-256 checksum.
 
 You can also open [Android release](https://github.com/TheGP/TwitchRecorder/actions/workflows/android-release.yml) and choose **Run workflow** on `master`. Leave **Publish** unchecked to test the build and signature. Check it to publish a new version directly from `master`.
 
-The workflow uses the encrypted repository secrets `ANDROID_KEYSTORE_BASE64` (PKCS12, alias `listener`) and `ANDROID_KEYSTORE_PASSWORD`. Keep a secure backup of the original signing key and password outside the repository.
+The workflow checks that the commit is on `master` and the version code exceeds every published Android version. Retry a failed publication from the same commit. A matching tag or draft can be reused. Published releases cannot be overwritten.
+
+The `android-release` environment accepts only `master` and `android-v*` tags. It holds the signing secrets `ANDROID_KEYSTORE_BASE64` (PKCS12, alias `listener`) and `ANDROID_KEYSTORE_PASSWORD`. Keep a secure backup of the original signing key and password outside the repository.
