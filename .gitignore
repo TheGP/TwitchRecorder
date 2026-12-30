@@ -5,6 +5,7 @@
 /transfer/*.lock
 /listener/config.json
 /listener/state.json
+/listener/archive-formats.json
 /listener/.state-*.json
 /listener/*.log
 /listener/*.exe

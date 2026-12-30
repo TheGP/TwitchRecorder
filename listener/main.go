@@ -19,12 +19,14 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -59,14 +61,36 @@ type recording struct {
 }
 
 type mediaInfo struct {
+	hasAudio bool
+	audio    *fragmentAudio
 	Kind     string  `json:"kind"`
 	Duration float64 `json:"duration"`
 }
 
+type probeVersion struct {
+	key      string
+	size     int64
+	modified time.Time
+	hash     string
+}
+
+type pendingProbe struct {
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	info    mediaInfo
+	err     error
+}
+
 type cachedInfo struct {
+	hash     string
 	size     int64
 	modified time.Time
 	info     mediaInfo
+}
+
+func (c cachedInfo) matches(entry archiveEntry) bool {
+	return c.size == entry.Size && c.modified.Equal(entry.ModTime) && c.hash == entry.Hashes["MD5"]
 }
 
 type avatarInfo struct {
@@ -104,9 +128,13 @@ type watchedStore struct {
 }
 
 type app struct {
+	downloadMu       sync.Mutex
+	downloadRevision string
+	downloadNames    []string
 	archive          *driveArchive
 	archiveEvict     bool
 	restoreMu        sync.Mutex
+	restoring        map[string]bool
 	liveRecorderPort int
 	recordingMu      sync.Mutex // Serializes favorite changes with deletion.
 	dir              string
@@ -115,6 +143,7 @@ type app struct {
 	store            *watchedStore
 	metaMu           sync.Mutex
 	meta             map[string]cachedInfo
+	probes           map[probeVersion]*pendingProbe
 	avatarMu         sync.Mutex
 	avatars          map[string]avatarInfo
 }
@@ -184,6 +213,7 @@ func run(configPath string) error {
 		if err != nil {
 			return err
 		}
+		serverApp.archive.loadFormats(filepath.Join(filepath.Dir(configPath), "archive-formats.json"))
 		serverApp.archiveEvict = cfg.ArchiveEvict
 	}
 	mux, err := serverApp.routes()
@@ -220,10 +250,12 @@ func run(configPath string) error {
 		}
 		listeners = append(listeners, listener)
 	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
 	if serverApp.archive != nil {
 		serverApp.archive.base = "http://" + listeners[0].Addr().String()
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		defer serverApp.archive.stopFormats(2 * time.Second)
+		defer serverApp.archive.server.stop()
 		go serverApp.archiveLoop(ctx)
 	}
 	serverErrors := make(chan error, len(listeners))
@@ -244,7 +276,12 @@ func run(configPath string) error {
 		log.Printf("Listening at %s://%s; media folder %s", scheme, addr, mediaDir)
 		go func() { serverErrors <- server.Serve(listener) }()
 	}
-	return <-serverErrors
+	select {
+	case err := <-serverErrors:
+		return err
+	case <-ctx.Done():
+		return nil
+	}
 }
 
 func listenAddresses(cfg config) ([]string, error) {
@@ -300,6 +337,7 @@ func (a *app) routes() (http.Handler, error) {
 		writeJSON(w, map[string]string{"status": "ok"})
 	})
 	mux.HandleFunc("GET /api/recordings", a.listHandler)
+	mux.HandleFunc("GET /api/downloads", a.downloadsHandler)
 	mux.HandleFunc("GET /api/archive/media/{name}", a.archiveMediaHandler)
 	mux.HandleFunc("POST /api/recordings/{name}/download", a.restoreHandler)
 	mux.HandleFunc("GET /api/live/{name}/stream", a.liveStreamHandler)
@@ -315,6 +353,65 @@ func (a *app) routes() (http.Handler, error) {
 	mux.HandleFunc("GET /api/avatars/{login}", a.avatarHandler)
 	mux.HandleFunc("DELETE /api/recordings/{name}", a.deleteHandler)
 	return mux, nil
+}
+
+// The transfer script publishes verified files by renaming their .download copies.
+func (a *app) downloadsHandler(w http.ResponseWriter, r *http.Request) {
+	revision, names, err := a.downloads()
+	if err != nil {
+		http.Error(w, "cannot read media folder", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	active := make(map[string]int64)
+	for _, name := range names {
+		stat, err := os.Lstat(filepath.Join(a.dir, name+".download"))
+		if err == nil && stat.Mode().IsRegular() && time.Since(stat.ModTime()) < 5*time.Minute {
+			active[name] = stat.Size()
+		}
+	}
+	writeJSON(w, map[string]any{"revision": revision, "active": active})
+}
+
+// Directory timestamps track renames, but writes only update the file itself.
+// Share the immutable list across tabs and keep tracking stalled files.
+func (a *app) downloads() (string, []string, error) {
+	a.downloadMu.Lock()
+	defer a.downloadMu.Unlock()
+	info, err := os.Stat(a.dir)
+	if err != nil {
+		return "", nil, err
+	}
+	revision := strconv.FormatInt(info.ModTime().UnixNano(), 10)
+	if revision != a.downloadRevision {
+		dir, err := os.Open(a.dir)
+		if err != nil {
+			return "", nil, err
+		}
+		defer dir.Close()
+		var names []string
+		for {
+			entries, err := dir.Readdirnames(64)
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return "", nil, err
+			}
+			for _, entry := range entries {
+				name, ok := strings.CutSuffix(entry, ".download")
+				if !ok {
+					continue
+				}
+				base, chat := strings.CutSuffix(name, ".chat.jsonl")
+				if validName(name) || chat && validName(base+".ts") {
+					names = append(names, name)
+				}
+			}
+		}
+		a.downloadNames, a.downloadRevision = names, revision
+	}
+	return revision, a.downloadNames, nil
 }
 
 func (a *app) localFiles() ([]recording, error) {
@@ -418,7 +515,7 @@ func (a *app) listHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	result := map[string]any{"folder": a.dir, "recordings": files}
-	if a.archive != nil && a.archive.entries() == nil {
+	if a.archive != nil && a.archive.unavailable() {
 		result["archive_unavailable"] = true
 	}
 	if a.liveRecorderPort != 0 {
@@ -458,16 +555,34 @@ func (a *app) deleteHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "favorite recordings are protected; remove the star before deleting", http.StatusConflict)
 		return
 	}
+	if status, err := a.removeUnarchivedFiles(name, path); err != nil {
+		http.Error(w, err.Error(), status)
+		return
+	}
+	a.metaMu.Lock()
+	delete(a.meta, name)
+	a.metaMu.Unlock()
+	if err := a.store.remove(name); err != nil {
+		log.Printf("Deleted %s but could not clear its saved status: %v", name, err)
+	}
+	writeJSON(w, map[string]bool{"deleted": true})
+}
+
+// Keep the catalog stable through both unlinks, then release it before taking metaMu.
+func (a *app) removeUnarchivedFiles(name, path string) (int, error) {
 	if a.archive != nil {
-		if _, archived := a.archive.entries()[name]; archived {
-			http.Error(w, "use Remove local copy for archived recordings", http.StatusConflict)
-			return
+		a.archive.mu.RLock()
+		defer a.archive.mu.RUnlock()
+		if a.archive.files == nil || a.archive.stale {
+			return http.StatusConflict, errors.New("Drive listing unavailable; local copy kept")
+		}
+		if _, archived := a.archive.files[name]; archived {
+			return http.StatusConflict, errors.New("use Remove local copy for archived recordings")
 		}
 	}
 	if err := os.Remove(path); err != nil {
 		log.Printf("Delete failed for %s: %v", name, err)
-		http.Error(w, "cannot delete recording", http.StatusInternalServerError)
-		return
+		return http.StatusInternalServerError, errors.New("cannot delete recording")
 	}
 	sidecar := chatPath(path)
 	if info, err := os.Lstat(sidecar); err == nil {
@@ -481,13 +596,7 @@ func (a *app) deleteHandler(w http.ResponseWriter, r *http.Request) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		log.Printf("Deleted %s but could not inspect its chat sidecar: %v", name, err)
 	}
-	a.metaMu.Lock()
-	delete(a.meta, name)
-	a.metaMu.Unlock()
-	if err := a.store.remove(name); err != nil {
-		log.Printf("Deleted %s but could not clear its saved status: %v", name, err)
-	}
-	writeJSON(w, map[string]bool{"deleted": true})
+	return http.StatusOK, nil
 }
 
 func chatPath(mediaPath string) string {
@@ -755,32 +864,102 @@ func profileImageURL(page []byte) string {
 }
 
 func (a *app) probe(ctx context.Context, name, path string, size int64, modified time.Time) (mediaInfo, error) {
-	key := name
+	entry := archiveEntry{Name: name, Size: size, ModTime: modified}
 	if len(a.archiveInputOptions(path)) != 0 {
-		key = path
+		current, ok := a.archive.entries()[name]
+		if !ok || current.Size != size || !current.ModTime.Equal(modified) {
+			return mediaInfo{}, errors.New("Drive recording changed before probe")
+		}
+		entry = current
 	}
-	a.metaMu.Lock()
-	cached, ok := a.meta[key]
-	a.metaMu.Unlock()
-	if ok && cached.size == size && cached.modified.Equal(modified) {
-		return cached.info, nil
-	}
-	info, err := a.probeSource(ctx, path)
-	if err != nil {
+	return a.sharedProbe(ctx, path, entry, false)
+}
+
+// Share only identical revisions. A canceled tab cannot cancel another
+// listener's probe, but the last waiter cancels any remaining work.
+func (a *app) sharedProbe(ctx context.Context, path string, entry archiveEntry, fresh bool) (mediaInfo, error) {
+	if err := ctx.Err(); err != nil {
 		return mediaInfo{}, err
 	}
+	remote := len(a.archiveInputOptions(path)) != 0
+	key := entry.Name
+	if remote {
+		key = path
+	}
+	v := probeVersion{key, entry.Size, entry.ModTime, entry.Hashes["MD5"]}
 	a.metaMu.Lock()
-	a.meta[key] = cachedInfo{size: size, modified: modified, info: info}
+	if cached, ok := a.meta[key]; !fresh && ok && (!remote || v.hash != "") && cached.matches(entry) {
+		a.metaMu.Unlock()
+		return cached.info, nil
+	}
+	if a.probes == nil {
+		a.probes = make(map[probeVersion]*pendingProbe)
+	}
+	call := a.probes[v]
+	if call == nil {
+		work, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		call = &pendingProbe{done: make(chan struct{}), cancel: cancel}
+		a.probes[v] = call
+		go func() {
+			defer cancel()
+			if remote {
+				call.info, call.err = a.checkPlayback(work, entry)
+			} else {
+				call.info, call.err = a.probeSource(work, path)
+			}
+			a.metaMu.Lock()
+			if remote && call.err == nil && !a.archive.matchesRevision(entry.Name, v.size, v.modified, v.hash) {
+				call.err = errors.New("Drive recording changed during probe")
+			}
+			if a.probes[v] == call {
+				delete(a.probes, v)
+				if call.err == nil && (!remote || v.hash != "") {
+					if a.meta == nil {
+						a.meta = make(map[string]cachedInfo)
+					}
+					a.meta[key] = cachedInfo{hash: v.hash, size: v.size, modified: v.modified, info: call.info}
+				}
+			}
+			close(call.done)
+			a.metaMu.Unlock()
+		}()
+	}
+	call.waiters++
 	a.metaMu.Unlock()
-	return info, nil
+	select {
+	case <-call.done:
+		return call.info, call.err
+	case <-ctx.Done():
+		a.metaMu.Lock()
+		call.waiters--
+		if call.waiters == 0 && a.probes[v] == call {
+			delete(a.probes, v)
+			call.cancel()
+		}
+		a.metaMu.Unlock()
+		return mediaInfo{}, ctx.Err()
+	}
 }
 
 func (a *app) probeSource(ctx context.Context, path string) (mediaInfo, error) {
+	return a.inspect(ctx, path, a.archiveInputOptions(path))
+}
+
+// FFprobe and FFmpeg open independent loopback requests. Share each
+// command's deadline with the proxy so a stalled request can be retried.
+func (a *app) probeInput(ctx context.Context, path string) string {
+	if end, ok := ctx.Deadline(); ok && a.archive != nil && strings.HasPrefix(path, a.archive.mediaURL("")) {
+		return path + "?probeUntil=" + strconv.FormatInt(end.UnixMilli(), 10)
+	}
+	return path
+}
+
+func (a *app) inspect(ctx context.Context, path string, options []string) (mediaInfo, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	args := []string{"-v", "error", "-show_entries", "format=duration:stream=codec_type", "-of", "json"}
-	args = append(args, a.archiveInputOptions(path)...)
-	command := exec.CommandContext(probeCtx, a.ffprobe, append(args, path)...)
+	args = append(args, options...)
+	command := exec.CommandContext(probeCtx, a.ffprobe, append(args, a.probeInput(probeCtx, path))...)
 	hideCommandWindow(command)
 	output, err := command.Output()
 	if err != nil {
@@ -807,6 +986,7 @@ func (a *app) probeSource(ctx context.Context, path string) (mediaInfo, error) {
 		case "video":
 			info.Kind = "video"
 		case "audio":
+			info.hasAudio = true
 			if info.Kind == "" {
 				info.Kind = "audio"
 			}
@@ -849,15 +1029,34 @@ func (a *app) streamHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	args := []string{"-nostdin", "-hide_banner", "-loglevel", "error"}
-	if start > 0 {
-		args = append(args, "-ss", strconv.FormatFloat(start, 'f', 3, 64))
+	var input io.ReadCloser
+	if info.audio != nil {
+		var skip float64
+		input, skip, err = a.audioInput(r.Context(), name, size, info, start)
+		if err != nil {
+			http.Error(w, "cannot open archived audio", http.StatusBadGateway)
+			return
+		}
+		defer input.Close()
+		args = append(args, "-protocol_whitelist", "pipe", "-format_whitelist", "mov", "-i", "pipe:0")
+		if skip > 0 {
+			args = append(args, "-ss", strconv.FormatFloat(skip, 'f', 3, 64))
+		}
+	} else {
+		if start > 0 {
+			args = append(args, "-ss", strconv.FormatFloat(start, 'f', 3, 64))
+		}
+		args = append(args, a.archiveInputOptions(path)...)
+		args = append(args, "-i", path)
 	}
-	args = append(args, a.archiveInputOptions(path)...)
-	args = append(args, "-i", path, "-map", "0:v:0?", "-map", "0:a:0?",
+	args = append(args, "-map", "0:v:0?", "-map", "0:a:0?",
 		"-dn", "-sn", "-c:v", "copy", "-c:a", "aac", "-b:a", "320k", "-avoid_negative_ts", "make_zero",
 		"-movflags", "+frag_keyframe+empty_moov+default_base_moof",
 		"-frag_duration", "2000000", "-f", "mp4", "pipe:1")
 	command := exec.CommandContext(r.Context(), a.ffmpeg, args...)
+	if input != nil {
+		command.Stdin = input
+	}
 	hideCommandWindow(command)
 	var stderr bytes.Buffer
 	command.Stderr = &stderr
@@ -1018,7 +1217,15 @@ func (s *watchedStore) remove(name string) error {
 
 // save is called with the store mutex held.
 func (s *watchedStore) save(next watchedFile) error {
-	temp, err := os.CreateTemp(filepath.Dir(s.path), ".state-*.json")
+	if err := saveJSON(s.path, next); err != nil {
+		return err
+	}
+	s.data = next
+	return nil
+}
+
+func saveJSON(path string, value any) error {
+	temp, err := os.CreateTemp(filepath.Dir(path), ".state-*.json")
 	if err != nil {
 		return err
 	}
@@ -1027,7 +1234,7 @@ func (s *watchedStore) save(next watchedFile) error {
 		temp.Close()
 		return err
 	}
-	if err := json.NewEncoder(temp).Encode(next); err != nil {
+	if err := json.NewEncoder(temp).Encode(value); err != nil {
 		temp.Close()
 		return err
 	}
@@ -1038,11 +1245,7 @@ func (s *watchedStore) save(next watchedFile) error {
 	if err := temp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(temp.Name(), s.path); err != nil {
-		return err
-	}
-	s.data = next
-	return nil
+	return os.Rename(temp.Name(), path)
 }
 
 func writeJSON(w http.ResponseWriter, value any) {

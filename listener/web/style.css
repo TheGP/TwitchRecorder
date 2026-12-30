@@ -71,7 +71,7 @@ h2 { letter-spacing: -.04em; }
   display: flex; flex-direction: column;
   gap: 30px; padding-top: 28px;
 }
-.library { width: 100%; }
+.library { width: 100%; --row-gap: 12px; }
 .section-heading { justify-content: space-between; margin-bottom: 24px; }
 .section-heading h2 { margin: 5px 0 0; font-size: 32px; }
 .icon-button {
@@ -90,6 +90,11 @@ h2 { letter-spacing: -.04em; }
 }
 .stat strong { display: block; font-size: 25px; line-height: 1.1; letter-spacing: -.04em; }
 .stat span { display: block; margin-top: 5px; color: #8798a4; font-size: 12px; }
+#downloads {
+  margin: 0 0 16px; padding: 10px 14px; border-radius: 10px;
+  background: #18362f; color: #92e9d1; font-size: 13px; line-height: 1.65;
+  white-space: pre-line; overflow-wrap: anywhere; font-variant-numeric: tabular-nums;
+}
 .library-controls { gap: 10px; }
 .search-wrap {
   flex: 1; min-width: 0; height: 43px;
@@ -132,7 +137,7 @@ input[type="checkbox"] { accent-color: #82e6c9; width: 15px; height: 15px; }
 .primary-subtle { color: #88dec7; border-color: #397263; background: #18362f; }
 .recording-list { border-top: 1px solid #202d38; }
 .recording-row {
-  width: 100%; min-height: 76px; gap: 12px; padding: 11px 12px;
+  width: 100%; min-height: 76px; gap: var(--row-gap); padding: 11px 12px;
   border-bottom: 1px solid #202d38;
   cursor: pointer;
   transition: background .15s ease;
@@ -140,7 +145,9 @@ input[type="checkbox"] { accent-color: #82e6c9; width: 15px; height: 15px; }
 .recording-row:hover { background: #14202a; }
 .recording-row.active { background: #172a2d; box-shadow: inset 3px 0 #81e5c9; }
 .recording-row.watched :is(.row-title-text, .row-meta, .row-play) { opacity: .6; }
-.row-check { flex: 0 0 auto; margin: 0 2px; }
+/* Match the row padding, status dot and gap before each checkbox. */
+.select-visible { padding-left: calc(12px + 10px + var(--row-gap)); }
+.select-visible input, .row-check { flex: 0 0 auto; margin: 0 2px; }
 .row-play {
   flex: 0 0 auto; width: 37px; height: 37px;
   display: grid; place-items: center; border-radius: 10px;
@@ -224,8 +231,8 @@ input[type="checkbox"] { accent-color: #82e6c9; width: 15px; height: 15px; }
 }
 .player-body.audio-mode .artwork { width: 150px; aspect-ratio: 1; border-radius: 18px; }
 .player-details { min-width: 0; }
-.player-title-row { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; }
-.player-title-actions { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+.player-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+.player-title-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
 .player-panel.is-empty .timeline,
 .player-panel.is-empty .player-control-row,
 .player-panel.is-empty .watched-toggle,
@@ -283,6 +290,11 @@ input[type="checkbox"] { accent-color: #82e6c9; width: 15px; height: 15px; }
 }
 .play-button:hover:not(:disabled) { background: #a6f5d9; }
 .transport-controls { grid-column: 2; display: flex; align-items: center; justify-content: center; gap: 12px; }
+.recording-step {
+  display: grid; place-items: center; width: 40px; height: 42px; padding: 0;
+  border: 0; border-radius: 10px; background: transparent; color: #cbe1df;
+}
+.recording-step:hover:not(:disabled) { color: #8ce5cd; background: #22343f; }
 .skip-button {
   min-width: 58px; min-height: 42px; padding: 5px 9px; border-radius: 10px;
   border: 1px solid #344b56; background: #172630; color: #cbe1df; font-size: 12px;
@@ -359,6 +371,11 @@ input[type="checkbox"] { accent-color: #82e6c9; width: 15px; height: 15px; }
   .app-shell { padding-left: 20px; padding-right: 20px; }
   .bulk-bar { gap: 7px; }
 }
+@media (max-width: 880px) {
+  .player-control-row { grid-template-columns: 1fr; gap: 10px; }
+  .transport-controls, .player-options { grid-column: 1; }
+  .player-options { justify-self: center; }
+}
 @media (max-width: 760px) {
   .app-header { align-items: flex-start; flex-direction: column; gap: 12px; padding: 22px 0; }
   .header-right { width: 100%; justify-content: space-between; }
@@ -366,21 +383,26 @@ input[type="checkbox"] { accent-color: #82e6c9; width: 15px; height: 15px; }
   .player-body.audio-mode { display: block; }
   .player-body.audio-mode .artwork { width: 96px; margin: 0 auto 12px; }
   .avatar-fallback { font-size: 38px; }
-  .player-control-row { grid-template-columns: 1fr; gap: 10px; }
-  .transport-controls, .player-options { grid-column: 1; }
-  .player-options { justify-self: center; }
   .chat-message { grid-template-columns: 44px minmax(0, 1fr); gap: 2px 8px; }
   .chat-text { grid-column: 2; }
   .section-heading h2 { font-size: 27px; }
 }
+@media (max-width: 600px) {
+  .bulk-bar { display: grid; grid-template-columns: repeat(3, 1fr); padding: 10px 0; }
+  .select-visible { grid-column: span 2; }
+  #selection-count { justify-self: end; }
+  .bulk-bar button { align-self: stretch; padding-inline: 4px; }
+}
 @media (max-width: 560px) {
   .row-meta { font-size: 10px; }
-  .recording-row { gap: 8px; }
+  .library { --row-gap: 8px; }
   .row-play { display: none; }
   .row-date { flex-basis: 72px; font-size: 10px; }
   .row-actions { gap: 2px; }
 }
 @media (max-width: 440px) {
+  .transport-controls { gap: 6px; }
+  .skip-button { min-width: 52px; padding-inline: 5px; }
   .app-shell { padding-left: 12px; padding-right: 12px; }
   .player-panel { padding: 18px 16px; }
   .player-body.audio-mode { grid-template-columns: 68px minmax(0, 1fr); gap: 10px; }
@@ -390,14 +412,11 @@ input[type="checkbox"] { accent-color: #82e6c9; width: 15px; height: 15px; }
   .stat { padding: 12px 9px; }
   .library-controls { flex-wrap: wrap; }
   .library-controls select { width: 100%; }
-  .bulk-bar { padding: 10px 0; }
-  .select-visible { width: 100%; }
-  .player-title-row { align-items: stretch; flex-direction: column; }
-  .player-title-actions { justify-content: flex-end; }
   .chat-message { grid-template-columns: 40px minmax(64px, auto) 1fr; gap: 6px; padding-left: 8px; padding-right: 8px; }
 }
 
 @media (max-width: 360px) {
+  .bookmark-controls button { width: 100%; }
   .row-date:not(.is-live) { display: none; }
   .row-date.is-live { flex-basis: auto; }
 }

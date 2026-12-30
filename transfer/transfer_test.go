@@ -121,7 +121,7 @@ func TestTransferVerification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, scenario := range []string{"success", "dry-run", "corrupt-download", "existing-different", "chat-not-finalized", "invalid-remote"} {
+	for _, scenario := range []string{"success", "cleanup-error", "dry-run", "corrupt-download", "existing-different", "chat-not-finalized", "invalid-remote"} {
 		t.Run(scenario, func(t *testing.T) {
 			fixture := t.TempDir()
 			remoteDir := filepath.Join(fixture, "remote")
@@ -152,6 +152,17 @@ func TestTransferVerification(t *testing.T) {
 			} else {
 				write(filepath.Join(remoteDir, chatName), []byte("chat"), 0600)
 			}
+			if scenario == "success" {
+				for _, file := range []string{name, chatName} {
+					write(filepath.Join(destination, file+".download.failed"), []byte("failed"), 0600)
+				}
+			}
+			if scenario == "cleanup-error" {
+				// File.Delete rejects a directory on all platforms.
+				if err := os.Mkdir(filepath.Join(destination, chatName+".download.failed"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if scenario == "existing-different" {
 				write(filepath.Join(destination, name), []byte("keep local file"), 0600)
 			}
@@ -175,7 +186,7 @@ func TestTransferVerification(t *testing.T) {
 				command.Env = append(command.Env, "TWITCH_TRANSFER_CORRUPT=1")
 			}
 			output, err := command.CombinedOutput()
-			wantSuccess := scenario == "success" || scenario == "dry-run"
+			wantSuccess := scenario == "success" || scenario == "cleanup-error" || scenario == "dry-run"
 			if (err == nil) != wantSuccess {
 				t.Fatalf("unexpected result: %v\n%s", err, output)
 			}
@@ -185,13 +196,31 @@ func TestTransferVerification(t *testing.T) {
 					t.Fatal("verified server copy was not removed")
 				}
 				for _, file := range []string{name, chatName} {
+					if _, err := os.Stat(filepath.Join(destination, file+".download.failed")); !os.IsNotExist(err) {
+						t.Fatalf("failed copy left after verified retry: %s", file)
+					}
 					data, err := os.ReadFile(filepath.Join(destination, file))
 					if err != nil || len(data) == 0 {
 						t.Fatalf("download missing: %s (%v)", file, err)
 					}
 				}
+			} else if scenario == "cleanup-error" {
+				if _, err := os.Stat(filepath.Join(remoteDir, chatName)); !os.IsNotExist(err) {
+					t.Fatalf("expected verified server chat copy to be removed, got %v", err)
+				}
+				if !os.IsNotExist(sourceErr) || !strings.Contains(string(output), "WARNING: Could not clean up "+chatName) {
+					t.Fatalf("expected warning and completed media transfer: %v\n%s", sourceErr, output)
+				}
 			} else if sourceErr != nil {
 				t.Fatalf("server media must be retained: %v", sourceErr)
+			}
+			if scenario == "corrupt-download" {
+				if _, err := os.Stat(filepath.Join(destination, chatName+".download")); !os.IsNotExist(err) {
+					t.Fatal("failed download still appears active")
+				}
+				if _, err := os.Stat(filepath.Join(destination, chatName+".download.failed")); err != nil {
+					t.Fatal(err)
+				}
 			}
 			calls, _ := os.ReadFile(filepath.Join(fixture, "calls.log"))
 			if scenario == "success" {

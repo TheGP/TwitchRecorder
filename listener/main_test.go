@@ -2,12 +2,14 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestListenAddresses(t *testing.T) {
@@ -452,5 +454,52 @@ func TestServeAvatarMissingImageIsNotCached(t *testing.T) {
 	serveAvatar(response, request, "")
 	if response.Code != http.StatusNotFound || response.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("missing image response: status=%d cache=%q", response.Code, response.Header().Get("Cache-Control"))
+	}
+}
+
+func TestDownloadStatus(t *testing.T) {
+	a := &app{dir: t.TempDir()}
+	for _, name := range []string{"clip.ts.download", "clip.chat.jsonl.download", "other.download", "done.ts", "stale.ts.download"} {
+		if err := os.WriteFile(filepath.Join(a.dir, name), []byte("data"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(filepath.Join(a.dir, "stale.ts.download"), old, old); err != nil {
+		t.Fatal(err)
+	}
+	status := func() (string, map[string]int64) {
+		rec := httptest.NewRecorder()
+		a.downloadsHandler(rec, httptest.NewRequest("GET", "/api/downloads", nil))
+		var result struct {
+			Revision string
+			Active   map[string]int64
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		return result.Revision, result.Active
+	}
+	revision, active := status()
+	if revision == "" || len(active) != 2 || active["clip.ts"] != 4 || active["clip.chat.jsonl"] != 4 {
+		t.Fatalf("unexpected status %q %v", revision, active)
+	}
+	if err := os.WriteFile(filepath.Join(a.dir, "stale.ts.download"), []byte("resumed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if next, resumed := status(); next != revision || resumed["stale.ts"] != 7 {
+		t.Fatalf("resumed transfer missing at unchanged revision: %q %v", next, resumed)
+	}
+}
+
+func TestDownloadsAcrossBatches(t *testing.T) {
+	a := &app{dir: t.TempDir()}
+	for i := 0; i < 70; i++ {
+		if err := os.WriteFile(filepath.Join(a.dir, fmt.Sprintf("clip-%d.ts.download", i)), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, names, err := a.downloads(); err != nil || len(names) != 70 {
+		t.Fatalf("got %d downloads, error %v", len(names), err)
 	}
 }

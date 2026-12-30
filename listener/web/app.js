@@ -1,9 +1,9 @@
 const el = Object.fromEntries([
-  "folder", "live-shortcut", "total-count", "unwatched-count", "watched-count", "refresh",
+  "folder", "downloads", "live-shortcut", "total-count", "unwatched-count", "watched-count", "refresh",
   "search", "sort", "select-visible", "selection-count", "mark-selected",
   "unmark-selected", "mark-all", "list", "list-empty",
   "player-panel", "artwork", "avatar", "avatar-fallback", "player-body", "video", "audio", "player-title", "player-subtitle",
-  "seek", "elapsed", "duration", "play", "volume",
+  "seek", "elapsed", "duration", "play", "volume", "previous", "next",
   "fullscreen", "player-watched", "player-favorite", "notice", "chat-toggle", "chat-panel",
   "chat-messages", "chat-empty", "chat-status", "skip-back", "skip-forward",
   "bookmarks-panel", "bookmark-note", "add-bookmark", "bookmark-markers", "bookmark-list"
@@ -14,11 +14,15 @@ const localPositionsKey = "twitch-listener-positions-v1";
 const storedPositions = readLocalState(localPositionsKey);
 const localPositions = storedPositions && typeof storedPositions === "object" && !Array.isArray(storedPositions) ? storedPositions : {};
 const progressSaves = new Map();
+let savedPlayback;
+let latestRefresh;
+let pendingFavorites;
 const progressClient = Array.from(crypto.getRandomValues(new Uint32Array(4)), (part) => part.toString(16).padStart(8, "0")).join("");
 let progressSequence = 0;
 let videoClickTimer;
 let seekReleaseTimer;
 let avatarRetryTimer;
+let inspection;
 const view = {
   recordings: [], selected: new Set(), favoritePending: new Set(), downloadPending: new Set(), filter: "all", current: null,
   info: null, media: null, start: 0, position: 0, seeking: false, loading: false,
@@ -64,9 +68,9 @@ function saveLocalState(force = false, seconds = currentPosition()) {
     }
     localStorage.setItem(localPositionsKey, JSON.stringify(localPositions));
     localStorage.setItem(localStateKey, JSON.stringify({
-      name: view.current,
-      position: Number.isFinite(seconds) ? seconds : 0,
-      playing: view.playing,
+      name: savedPlayback?.name ?? view.current,
+      position: savedPlayback?.position ?? (Number.isFinite(seconds) ? seconds : 0),
+      playing: savedPlayback?.playing ?? view.playing,
       volume: Number(el.volume.value),
       search: el.search.value, sort: el.sort.value, filter: view.filter
     }));
@@ -101,12 +105,12 @@ function formatRecordingDate(date) {
   return first.length === 4 ? `${last}.${month}.${first}` : `${first}.${month}.${last}`;
 }
 
-function visibleRecordings() {
+function visibleRecordings(includeCurrent = false) {
   const query = el.search.value.trim().toLowerCase();
   const files = view.recordings.filter((file) => {
     if (file.live) return false;
     if (view.filter === "watched" && !file.watched) return false;
-    if (view.filter === "unwatched" && file.watched) return false;
+    if (view.filter === "unwatched" && file.watched && !(includeCurrent && file.name === view.current)) return false;
     if (view.filter === "favorites" && !file.favorite) return false;
     return file.name.toLowerCase().includes(query);
   });
@@ -130,18 +134,45 @@ function renderStats() {
   el["live-shortcut"].textContent = `${live} Live`;
 }
 
+function adjacentRecording(direction, files = visibleRecordings(true)) {
+  const current = files.findIndex(file => file.name === view.current);
+  if (current < 0) return;
+  for (let i = current + direction; i >= 0 && i < files.length; i += direction) {
+    if (!files[i].live && !files[i].watched) return files[i].name;
+  }
+}
+
+function stepRecording(direction) {
+  const name = adjacentRecording(direction);
+  if (name) return openRecording(name);
+}
+
+let activeRow;
+
+function updateRowPlayback(target = activeRow) {
+  if (!target) return;
+  const { row, icon, file } = target;
+  const playing = view.current === file.name && view.media && !view.media.paused && !view.media.ended;
+  icon.textContent = playing ? "Ⅱ" : "▶";
+  row.setAttribute("aria-label", `${playing ? "Pause" : "Play"} ${file.name}, ${file.live ? "live" : file.watched ? "watched" : "unwatched"}${file.remote ? ", stored on Google Drive" : ""}`);
+}
+
 function renderList() {
-  const files = visibleRecordings();
+  // Keep the current position in the order even after Mark watched hides its row.
+  const order = visibleRecordings(true);
+  el.previous.disabled = !adjacentRecording(-1, order);
+  el.next.disabled = !adjacentRecording(1, order);
+  const files = view.filter === "unwatched" ? order.filter(file => file.live || !file.watched) : order;
+  activeRow = null;
   el.list.replaceChildren();
   el["list-empty"].hidden = files.length !== 0;
   for (const file of files) {
     const { channel, date } = recordingParts(file.name);
-    const isPlaying = view.current === file.name && view.media && !view.media.paused && !view.media.ended;
     const row = document.createElement("div");
+    row.dataset.name = file.name;
     row.className = "recording-row" + (file.live ? " row-live" : "") + (view.current === file.name ? " active" : "") + (file.watched ? " watched" : "");
     row.setAttribute("role", "button");
     row.setAttribute("tabindex", "0");
-    row.setAttribute("aria-label", `${isPlaying ? "Pause" : "Play"} ${file.name}, ${file.live ? "live" : file.watched ? "watched" : "unwatched"}${file.remote ? ", stored on Google Drive" : ""}`);
     const checkbox = document.createElement("input");
     checkbox.type = "checkbox";
     checkbox.className = "row-check";
@@ -156,7 +187,6 @@ function renderList() {
     });
     const icon = document.createElement("div");
     icon.className = "row-play";
-    icon.textContent = isPlaying ? "Ⅱ" : "▶";
     icon.setAttribute("aria-hidden", "true");
     const main = document.createElement("div");
     main.className = "row-main";
@@ -173,7 +203,7 @@ function renderList() {
     const titleText = document.createElement("span");
     titleText.className = "row-title-text";
     titleText.textContent = channel;
-    title.append(titleText);
+    title.prepend(titleText);
     const meta = document.createElement("div");
     meta.className = "row-meta";
     meta.textContent = file.live ? file.name : `${file.name} · ${formatSize(file.size)}${file.has_chat ? " · chat" : ""}`;
@@ -188,14 +218,12 @@ function renderList() {
     dot.title = file.watched ? "" : "Unwatched";
     dot.setAttribute("aria-hidden", "true");
     row.append(dot, checkbox, icon, main, recordingDate);
+    const target = { row, icon, file };
+    if (view.current === file.name) activeRow = target;
+    updateRowPlayback(target);
     const favoriteButton = document.createElement("button");
     favoriteButton.type = "button";
     favoriteButton.className = "favorite-button row-favorite";
-    favoriteButton.textContent = file.favorite ? "★" : "☆";
-    favoriteButton.title = file.favorite ? "Favorite: protected from deletion. Click to remove star." : "Add favorite and protect from deletion";
-    favoriteButton.setAttribute("aria-label", `${file.favorite ? "Remove" : "Add"} favorite ${file.name}`);
-    favoriteButton.setAttribute("aria-pressed", String(Boolean(file.favorite)));
-    favoriteButton.disabled = Boolean(file.live) || view.favoritePending.has(file.name);
     favoriteButton.addEventListener("click", (event) => {
       event.stopPropagation();
       setFavorite(file.name, !file.favorite);
@@ -219,23 +247,22 @@ function renderList() {
     } else {
       const deleteButton = document.createElement("button");
       deleteButton.type = "button";
-      deleteButton.className = "row-delete";
-      deleteButton.title = file.favorite ? "Remove the favorite star before deleting" : `Delete ${file.name}`;
-      deleteButton.disabled = Boolean(file.live || file.favorite) || view.favoritePending.has(file.name);
       deleteButton.setAttribute("aria-label", `Delete ${file.name}`);
       deleteButton.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M10 4h4M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg>';
+      deleteButton.className = "row-delete";
       deleteButton.addEventListener("click", async (event) => {
         event.stopPropagation();
         deleteButton.disabled = true;
         try {
           await deleteRecording(file.name);
         } finally {
-          deleteButton.disabled = Boolean(file.live || file.favorite) || view.favoritePending.has(file.name);
+          updateRowFavorite(file, row);
         }
       });
       actions.append(deleteButton);
     }
     row.append(actions);
+    updateRowFavorite(file, row);
     row.addEventListener("click", () => openRecording(file.name));
     row.addEventListener("keydown", (event) => {
       if (event.target === row && (event.key === "Enter" || event.key === " ")) {
@@ -245,11 +272,11 @@ function renderList() {
     });
     el.list.append(row);
   }
-  renderSelection();
+  renderSelection(files);
 }
 
-function renderSelection() {
-  const visible = visibleRecordings().filter((file) => !file.live);
+function renderSelection(files = visibleRecordings()) {
+  const visible = files.filter((file) => !file.live);
   const chosen = visible.filter((file) => view.selected.has(file.name)).length;
   el["selection-count"].textContent = `${view.selected.size} selected`;
   el["mark-selected"].disabled = view.selected.size === 0;
@@ -259,10 +286,24 @@ function renderSelection() {
   el["select-visible"].indeterminate = chosen > 0 && chosen < visible.length;
 }
 
-async function refresh() {
+function refresh() {
+  pendingFavorites = new Map();
+  latestRefresh = loadLibrary(pendingFavorites);
+  return latestRefresh;
+}
+
+async function loadLibrary(favorites) {
+  // Superseded callers (including live playback) need the newest result too.
   try {
     const result = await api("/api/recordings");
+    if (favorites !== pendingFavorites) return latestRefresh;
+    if (favorites.size) {
+      for (const file of result.recordings) {
+        if (favorites.has(file.name)) file.favorite = favorites.get(file.name);
+      }
+    }
     view.recordings = result.recordings;
+    view.archiveUnavailable = Boolean(result.archive_unavailable);
     el.folder.textContent = result.folder;
     el.folder.title = result.folder;
     const names = new Set(view.recordings.filter((file) => !file.live).map((file) => file.name));
@@ -277,9 +318,17 @@ async function refresh() {
     if (result.live_unavailable) notices.push("Live recordings unavailable. Check the recorder connection.");
     if (result.archive_unavailable) notices.push("Google Drive archive unavailable.");
     notify(notices.join(" "));
+    if (savedPlayback && view.recordings.some(file => file.name === savedPlayback.name)) {
+      if (!inspection) void openRecording(savedPlayback.name, { restore: true, shouldPlay: savedPlayback.playing === true });
+    } else if (!result.archive_unavailable && !result.live_unavailable) {
+      savedPlayback = null;
+    }
     return result;
   } catch (error) {
+    if (favorites !== pendingFavorites) return latestRefresh;
     notify(`Library unavailable: ${error.message}`);
+  } finally {
+    if (favorites === pendingFavorites) pendingFavorites = null;
   }
 }
 
@@ -297,11 +346,32 @@ async function setWatched(names, watched, all = false) {
   }
 }
 
+function updateRowFavorite(file, row) {
+  const favoriteButton = row.querySelector(".row-favorite");
+  favoriteButton.textContent = file.favorite ? "★" : "☆";
+  favoriteButton.title = file.favorite ? "Favorite: protected from deletion. Click to remove star." : "Add favorite and protect from deletion";
+  favoriteButton.setAttribute("aria-label", `${file.favorite ? "Remove" : "Add"} favorite ${file.name}`);
+  favoriteButton.setAttribute("aria-pressed", String(Boolean(file.favorite)));
+  favoriteButton.disabled = Boolean(file.live) || view.favoritePending.has(file.name);
+  const deleteButton = row.querySelector(".row-delete");
+  if (deleteButton) {
+    const unavailable = view.archiveUnavailable && !file.archived;
+    deleteButton.title = unavailable ? "Waiting for Google Drive listing" : file.favorite ? "Remove the favorite star before deleting" : `Delete ${file.name}`;
+    deleteButton.disabled = Boolean(file.live || file.favorite || unavailable) || view.favoritePending.has(file.name);
+  }
+}
+
+function updateFavoriteControls(name) {
+  const file = view.recordings.find((item) => item.name === name);
+  const row = el.list.querySelector(`[data-name="${name}"]`);
+  if (file && row) updateRowFavorite(file, row);
+  updateFavoriteButton();
+}
+
 async function setFavorite(name, favorite) {
   if (view.favoritePending.has(name)) return;
   view.favoritePending.add(name);
-  renderList();
-  updateFavoriteButton();
+  updateFavoriteControls(name);
   try {
     await api("/api/favorites", {
       method: "PATCH",
@@ -309,14 +379,42 @@ async function setFavorite(name, favorite) {
       body: JSON.stringify({ name, favorite })
     });
     const file = view.recordings.find((item) => item.name === name);
+    pendingFavorites?.set(name, favorite);
     if (file) file.favorite = favorite;
-    await refresh();
+    if (view.filter === "favorites") renderList();
   } catch (error) {
     notify(`Could not save favorite: ${error.message}`);
   } finally {
     view.favoritePending.delete(name);
-    renderList();
-    updateFavoriteButton();
+    updateFavoriteControls(name);
+  }
+}
+
+let transferRevision;
+let checkingDownloads = false;
+
+function renderDownloads(transfers) {
+  const lines = [];
+  for (const [name, bytes] of Object.entries(transfers)) {
+    lines.push(`Downloading from server · ${name} · ${formatSize(bytes)}`);
+  }
+  el.downloads.hidden = !lines.length;
+  el.downloads.textContent = lines.join("\n");
+}
+
+async function checkDownloads() {
+  if (document.hidden || checkingDownloads) return;
+  checkingDownloads = true;
+  try {
+    const result = await api("/api/downloads");
+    if (!result.active) return;
+    renderDownloads(result.active);
+    if (transferRevision && transferRevision !== result.revision && !await refresh()) return;
+    transferRevision = result.revision;
+  } catch {
+    // The regular library refresh still runs if the status endpoint is unavailable.
+  } finally {
+    checkingDownloads = false;
   }
 }
 
@@ -346,22 +444,25 @@ async function deleteRecording(name) {
     ? `Remove the local copy of ${name}? It will remain playable from Google Drive.`
     : `Permanently delete ${name} from ${el.folder.textContent}? Its chat and bookmarks will also be removed.`;
   if (!window.confirm(message)) return;
+  if (view.current === name && document.fullscreenElement) await document.exitFullscreen();
   const wasCurrent = view.current === name;
-  const position = view.start + (view.media?.currentTime || 0);
+  const position = currentPosition();
   if (wasCurrent) {
-    if (document.fullscreenElement) await document.exitFullscreen();
+    savedPlayback = null;
     view.current = null;
+    el.previous.disabled = el.next.disabled = true;
     view.info = null;
     view.playing = false;
     resetChat();
     stopMedia();
   }
+  const version = view.streamVersion;
   try {
     await api(`/api/recordings/${encodeURIComponent(name)}${file?.archived ? "?local=1" : ""}`, { method: "DELETE" });
     if (!file?.archived) delete localPositions[name];
     saveLocalState(true);
     view.selected.delete(name);
-    if (wasCurrent) {
+    if (wasCurrent && version === view.streamVersion) {
       view.start = 0;
       view.loading = false;
       view.seeking = false;
@@ -380,12 +481,14 @@ async function deleteRecording(name) {
     await refresh();
     notify(file?.archived ? `Removed local copy of ${name}` : `Deleted ${name}`);
   } catch (error) {
-    if (wasCurrent) await openRecording(name, { start: position, shouldPlay: false });
+    if (wasCurrent && version === view.streamVersion) await openRecording(name, { start: position, shouldPlay: false });
     notify(`Could not delete ${name}: ${error.message}`);
   }
 }
 
 function stopMedia() {
+  inspection?.abort();
+  inspection = null;
   clearTimeout(videoClickTimer);
   clearTimeout(avatarRetryTimer);
   view.streamVersion++;
@@ -580,6 +683,7 @@ async function handleLiveInterruption(media) {
 }
 
 async function openRecording(name, options = {}) {
+  if (!options.restore) savedPlayback = null;
   const file = view.recordings.find((item) => item.name === name);
   const isLive = Boolean(file?.live);
   if (view.current === name && view.info?.live === isLive) {
@@ -614,9 +718,12 @@ async function openRecording(name, options = {}) {
   renderList();
   updateFavoriteButton();
   try {
+    if (!isLive) inspection = new AbortController();
     const info = isLive ? { kind: "audio", duration: Infinity, live: true }
-      : { ...await api(`/api/recordings/${encodeURIComponent(name)}/info`), live: false };
+      : { ...await api(`/api/recordings/${encodeURIComponent(name)}/info`, { signal: inspection.signal }), live: false };
     if (view.streamVersion !== version) return;
+    inspection = null;
+    savedPlayback = null;
     view.info = info;
     const hasVideo = info.kind === "video";
     view.media = hasVideo ? el.video : el.audio;
@@ -650,6 +757,7 @@ async function openRecording(name, options = {}) {
     await playAt(Number.isFinite(saved) && saved >= 0 ? saved : (file?.progress || 0), view.playing, false);
   } catch (error) {
     if (view.streamVersion === version) {
+      inspection = null;
       notify(`Cannot open recording: ${error.message}`);
     }
   }
@@ -891,7 +999,7 @@ for (const media of [el.video, el.audio]) {
       el.play.textContent = "Ⅱ";
       el.play.setAttribute("aria-label", "Pause");
       saveLocalState(true);
-      renderList();
+      updateRowPlayback();
       notify("");
     }
   });
@@ -904,7 +1012,7 @@ for (const media of [el.video, el.audio]) {
         saveProgress(true);
         saveLocalState(true);
       }
-      renderList();
+      updateRowPlayback();
     }
   });
   media.addEventListener("ended", async () => {
@@ -919,20 +1027,17 @@ for (const media of [el.video, el.audio]) {
         recoverMediaError(media);
         return;
       }
-      const visible = visibleRecordings();
-      const index = visible.findIndex((item) => item.name === name);
-      const nextName = index >= 0 ? visible.slice(index + 1).find((item) => !item.live && !item.watched)?.name : null;
       view.playing = false;
       view.requestedPlay = false;
       saveLocalState(true);
       saveProgress(true);
       updateTimeline();
-      renderList();
+      updateRowPlayback();
       const file = view.recordings.find((item) => item.name === name);
       if (file && !file.watched && reachedEnd) {
         await setWatched([name], true);
       }
-      if (reachedEnd && nextName && view.current === name && !view.playing) await openRecording(nextName);
+      if (view.current === name && !view.playing) await stepRecording(1);
     }
   });
   media.addEventListener("error", () => {
@@ -1032,6 +1137,8 @@ async function toggleFullscreen() {
 }
 
 el.play.addEventListener("click", togglePlayback);
+el.previous.addEventListener("click", () => stepRecording(-1));
+el.next.addEventListener("click", () => stepRecording(1));
 el["skip-back"].addEventListener("click", () => seekTo(currentPosition() - 30));
 el["skip-forward"].addEventListener("click", () => seekTo(currentPosition() + 30));
 el["add-bookmark"].addEventListener("click", () => changeBookmark());
@@ -1094,10 +1201,9 @@ window.addEventListener("pagehide", () => {
 });
 window.addEventListener("pageshow", () => { view.leaving = false; });
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) {
-    saveLocalState(true);
-    saveProgress(true);
-  }
+  if (!document.hidden) return checkDownloads();
+  saveLocalState(true);
+  saveProgress(true);
 });
 
 async function initialize() {
@@ -1114,11 +1220,11 @@ async function initialize() {
       });
     }
   }
+  if (typeof saved?.name === "string") savedPlayback = saved;
   await refresh();
-  if (saved && typeof saved.name === "string" && view.recordings.some((file) => file.name === saved.name)) {
-    await openRecording(saved.name, { shouldPlay: saved.playing === true });
-  }
 }
 
+checkDownloads();
 initialize();
+setInterval(checkDownloads, 4000);
 setInterval(refresh, 60_000);

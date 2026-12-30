@@ -55,9 +55,15 @@
             </div>
             <div class="player-control-row">
               <div class="transport-controls">
+                <button id="previous" class="recording-step" aria-label="Previous unwatched recording" title="Previous unwatched recording" disabled>
+                  <svg viewBox="0 0 24 24" width="21" height="21" fill="currentColor" aria-hidden="true"><path d="M5 4h2v16H5zM19 4v16L8 12z"/></svg>
+                </button>
                 <button id="skip-back" class="skip-button" aria-label="Back 30 seconds" title="Back 30 seconds" disabled>↶ 30s</button>
                 <button id="play" class="play-button" aria-label="Play" disabled>▶</button>
                 <button id="skip-forward" class="skip-button" aria-label="Forward 30 seconds" title="Forward 30 seconds" disabled>30s ↷</button>
+                <button id="next" class="recording-step" aria-label="Next unwatched recording" title="Next unwatched recording" disabled>
+                  <svg viewBox="0 0 24 24" width="21" height="21" fill="currentColor" aria-hidden="true"><path d="M17 4h2v16h-2zM5 4v16l11-8z"/></svg>
+                </button>
               </div>
               <div class="player-options">
                 <label>Volume <input id="volume" type="range" min="0" max="1" value="1" step="0.05" aria-label="Volume"></label>
@@ -103,6 +109,7 @@
           <div class="stat"><strong id="watched-count">0</strong><span>watched</span></div>
         </div>
 
+        <div id="downloads" role="status" hidden></div>
         <div class="library-controls">
           <label class="search-wrap">
             <span aria-hidden="true">⌕</span>

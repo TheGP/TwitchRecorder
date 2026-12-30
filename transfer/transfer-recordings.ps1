@@ -66,18 +66,31 @@ function Copy-VerifiedFile([string]$Name, [string]$RemoteHash) {
             Remove-Item -LiteralPath $temporaryPath -Force
         }
         $remoteSource = '{0}:{1}/{2}' -f $Remote, $RemoteDir.TrimEnd('/'), $Name
-        $copyOutput = & $scp -B -q -p -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes $remoteSource $temporaryPath 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            throw "SCP failed for $Name`: $($copyOutput -join ' ')"
+        try {
+            $copyOutput = & $scp -B -q -p -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes $remoteSource $temporaryPath 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                throw "SCP failed for $Name`: $($copyOutput -join ' ')"
+            }
+            $localHash = (Get-FileHash -LiteralPath $temporaryPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($localHash -ne $RemoteHash -or (Get-RemoteHash $Name) -ne $RemoteHash) {
+                throw "Checksum changed during transfer; keeping server copy: $Name"
+            }
+            [System.IO.File]::Move($temporaryPath, $finalPath)
+        } catch {
+            # Preserve the failed copy for inspection without reporting an active download.
+            if ([System.IO.File]::Exists($temporaryPath)) {
+                Move-Item -LiteralPath $temporaryPath -Destination "$temporaryPath.failed" -Force
+            }
+            throw
         }
-        $localHash = (Get-FileHash -LiteralPath $temporaryPath -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($localHash -ne $RemoteHash -or (Get-RemoteHash $Name) -ne $RemoteHash) {
-            throw "Checksum changed during transfer; keeping server copy: $Name"
-        }
-        [System.IO.File]::Move($temporaryPath, $finalPath)
     }
     if ((Get-RemoteHash $Name) -ne $localHash) {
         throw "Checksum changed before removal; keeping server copy: $Name"
+    }
+    try {
+        [System.IO.File]::Delete("$finalPath.download.failed")
+    } catch {
+        Write-TransferLog "WARNING: Could not clean up $Name.download.failed: $($_.Exception.Message)"
     }
     Invoke-Remote "bash /root/TwitchRecorder/delete-verified-recording.sh $Name $localHash" | Out-Null
     Write-TransferLog "Transferred and removed server copy: $Name"

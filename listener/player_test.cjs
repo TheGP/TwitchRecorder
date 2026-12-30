@@ -557,3 +557,270 @@ test("Drive rows show a cloud and put icon-only download before the favorite", a
   await tick();
   assert.ok(requests.some(({ url, method }) => url === `/api/recordings/${remote.name}/download` && method === "POST"));
 });
+
+test("a pending local removal cannot reset or reopen over another recording", async () => {
+  for (const ok of [true, false]) {
+    const { run, context, document } = await player({ recording: { archived: true } });
+    context.window.confirm = () => true;
+    const fetch = context.fetch;
+    let finish;
+    context.fetch = (url, options) => options?.method === "DELETE"
+      ? new Promise(resolve => { finish = () => resolve({ ok, status: ok ? 200 : 409, json: async () => ({}), text: async () => "verification failed" }); })
+      : fetch(url, options);
+    run('view.recordings.push({name: "other.ts"})');
+    const removal = run("deleteRecording(view.current)");
+    await run('openRecording("other.ts", { start: 45 })');
+    finish();
+    await removal;
+    assert.equal(run("view.current"), "other.ts");
+    assert.equal(run("view.start"), 45);
+    assert.equal(document.getElementById("play").disabled, false);
+    assert.equal(document.getElementById("player-panel").classList.contains("is-empty"), false);
+  }
+});
+
+test("changing recordings aborts the previous inspection", async () => {
+  const { run, context, recording } = await player({ initializeOnly: true });
+  const fetch = context.fetch;
+  let signal;
+  context.fetch = (url, options) => {
+    if (!url.endsWith("/slow.ts/info")) return fetch(url, options);
+    signal = options.signal;
+    return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+  };
+  const first = run('openRecording("slow.ts")');
+  await run(`openRecording(${JSON.stringify(recording.name)})`);
+  assert.equal(signal.aborted, true);
+  await first;
+  assert.equal(run("view.current"), recording.name);
+  assert.equal(run("view.info.duration"), 120);
+});
+
+test("favoriting keeps the existing row and updates deletion protection", async () => {
+  const { run, document, requests } = await player();
+  const row = document.querySelector(".recording-row");
+  await run("setFavorite(view.current, true)");
+  assert.equal(document.querySelector(".recording-row"), row);
+  assert.equal(row.querySelector(".row-favorite").getAttribute("aria-pressed"), "true");
+  assert.equal(row.querySelector(".row-delete").disabled, true);
+  assert.equal(requests.filter(r => r.url === "/api/recordings").length, 1);
+  await run('view.filter = "favorites"; setFavorite(view.current, false)');
+  assert.equal(document.querySelector(".recording-row"), null);
+});
+
+test("permanent delete is disabled until the archive listing is available", async () => {
+  let unavailable = true;
+  const { document, run } = await player({ library: () => ({ archive_unavailable: unavailable }) });
+  assert.equal(document.querySelector(".row-delete").disabled, true);
+  unavailable = false;
+  await run("refresh()");
+  assert.equal(document.querySelector(".row-delete").disabled, false);
+});
+
+test("a delayed refresh preserves a confirmed favorite and applies other updates", async () => {
+  const { run, context, document, recording } = await player();
+  const original = context.fetch;
+  let finish;
+  context.fetch = (url, options) => {
+    if (url !== "/api/recordings") return original(url, options);
+    const snapshot = { ...recording, favorite: false, watched: true };
+    return new Promise(resolve => {
+      finish = () => resolve({ ok: true, json: async () => ({ recordings: [snapshot] }) });
+    });
+  };
+  const pending = run("refresh()");
+  await run("setFavorite(view.current, true)");
+  finish();
+  await pending;
+  assert.equal(run("view.recordings[0].watched"), true);
+  assert.equal(document.querySelector(".row-favorite").getAttribute("aria-pressed"), "true");
+  assert.equal(document.querySelector(".row-delete").disabled, true);
+  context.fetch = original;
+  await run("refresh()");
+  assert.equal(document.querySelector(".row-delete").disabled, false);
+});
+
+test("overlapping refreshes return the newest library and ignore late responses", async () => {
+  const { run, context, recording, document } = await player();
+  const replies = [];
+  const fetch = context.fetch;
+  context.fetch = (url, options) => url === "/api/recordings"
+    ? new Promise((resolve, reject) => replies.push({ resolve, reject }))
+    : fetch(url, options);
+  const oldest = run("refresh()");
+  const older = run("refresh()");
+  await run("setFavorite(view.current, true)");
+  const latest = run("refresh()");
+  const snapshot = { folder: "/new", archive_unavailable: true, recordings: [{ ...recording, favorite: false }] };
+  replies[2].resolve({ ok: true, json: async () => snapshot });
+  await latest;
+  replies[1].resolve({ ok: true, json: async () => ({ folder: "/old", recordings: [recording] }) });
+  replies[0].reject(new Error("stale failure"));
+  assert.equal(await older, snapshot);
+  assert.equal(await oldest, snapshot);
+  assert.equal(run("view.recordings[0].favorite"), false);
+  assert.equal(document.querySelector(".row-delete").disabled, true);
+  assert.equal(document.getElementById("notice").textContent, "Google Drive archive unavailable.");
+});
+
+test("scheduled transfer shows bytes and refreshes only when the directory changes", async () => {
+  const recordings = [];
+  const { context, run, document, requests } = await player({ initializeOnly: true, library: () => ({ recordings: [...recordings] }) });
+  const fetch = context.fetch;
+  let status = { revision: "1", active: { "new.ts": 2097152 } };
+  context.fetch = (url, options) => url.startsWith("/api/downloads")
+    ? { ok: true, json: async () => status } : fetch(url, options);
+  const count = () => requests.filter(r => r.url === "/api/recordings").length;
+  const before = count();
+  await run("checkDownloads()");
+  assert.match(document.getElementById("downloads").textContent, /new.ts.*2 MB/);
+  await run("checkDownloads()");
+  assert.equal(count(), before);
+  recordings.push({ name: "new.ts", size: 2097152, modified: "2026-12-30" });
+  status = { revision: "2", active: {} };
+  await run("checkDownloads()");
+  assert.equal(count(), before + 1);
+  assert.ok(document.querySelector('[data-name="new.ts"]'));
+  assert.ok(document.getElementById("downloads").hidden);
+});
+
+test("previous and next follow the list, skip watched and live rows, and stop at the ends", async () => {
+  const recordings = ["a", "b", "c", "d", "e"].map((id, i) => ({
+    name: id + ".ts", modified: "2026-12-0" + (i + 1), watched: i % 2 === 1, remote: i === 4
+  }));
+  recordings.push({ name: "live.ts", live: true });
+  const { document, run } = await player({ initializeOnly: true, library: () => ({ recordings }) });
+  const previous = document.getElementById("previous");
+  const next = document.getElementById("next");
+  await run('el.sort.querySelector("option[value=oldest]").selected = true; openRecording("c.ts")');
+  previous.click();
+  await tick();
+  assert.equal(run("view.current"), "a.ts");
+  assert.ok(previous.disabled);
+  next.click();
+  await tick();
+  assert.equal(run("view.current"), "c.ts");
+  next.click();
+  await tick();
+  assert.equal(run("view.current"), "e.ts");
+  assert.ok(next.disabled);
+  run('el.sort.querySelector("option[value=newest]").selected = true; renderList()');
+  assert.ok(previous.disabled);
+  assert.equal(next.disabled, false);
+  run('el.search.value = "e.ts"; renderList()');
+  assert.ok(next.disabled);
+});
+
+test("marking the current recording watched keeps navigation in the unwatched filter", async () => {
+  const recordings = ["a.ts", "b.ts", "c.ts"].map(name => ({ name }));
+  const { document, run } = await player({ initializeOnly: true, library: () => ({ recordings }) });
+  await run('view.filter = "unwatched"; el.sort.querySelector("option[value=name]").selected = true; openRecording("b.ts")');
+  recordings[1].watched = true;
+  await run("refresh()");
+  assert.equal(document.querySelector('[data-name="b.ts"]'), null);
+  assert.equal(run("adjacentRecording(-1)"), "a.ts");
+  assert.equal(run("adjacentRecording(1)"), "c.ts");
+});
+
+test("delayed Drive startup restores saved playback once unless the user chose another recording", async () => {
+  for (const manual of [false, true]) {
+    const remote = { name: "saved.ts", remote: true, progress: 45 };
+    const key = "twitch-listener-player-v1";
+    const storage = new Map([[key, JSON.stringify({ name: remote.name, playing: false })]]);
+    let ready = false;
+    const { run, requests } = await player({
+      initializeOnly: true, storage,
+      library: () => ({ archive_unavailable: !ready, recordings: [
+        { name: "local.ts" }, ...(ready ? [remote] : [])
+      ] })
+    });
+    assert.equal(run("view.current"), null);
+    run("saveLocalState(true)");
+    assert.equal(JSON.parse(storage.get(key)).name, remote.name);
+    if (manual) await run('openRecording("local.ts", { shouldPlay: false })');
+    ready = true;
+    await run("refresh()");
+    await tick();
+    await run("refresh()");
+    assert.equal(run("view.current"), manual ? "local.ts" : remote.name);
+    assert.equal(run("view.media.paused"), true);
+    if (!manual) assert.equal(run("currentPosition()"), 45);
+    assert.equal(requests.filter(r => r.url.endsWith("/saved.ts/info")).length, manual ? 0 : 1);
+  }
+});
+
+test("play and pause keep library rows and update the active icon and label", async () => {
+  const { document, run } = await player();
+  const row = document.querySelector(".recording-row.active");
+  await run("view.media.play()");
+  assert.equal(document.querySelector(".recording-row.active"), row);
+  assert.equal(row.querySelector(".row-play").textContent, "Ⅱ");
+  assert.match(row.getAttribute("aria-label"), /^Pause /);
+  run('view.media.pause(); view.media.dispatchEvent(new Event("pause"))');
+  assert.equal(document.querySelector(".recording-row.active"), row);
+  assert.equal(row.querySelector(".row-play").textContent, "▶");
+  assert.match(row.getAttribute("aria-label"), /^Play /);
+});
+
+test("saved Drive playback survives a failed inspection and retries once on refresh", async () => {
+  const key = "twitch-listener-player-v1";
+  const remote = { name: "saved.ts", remote: true, progress: 45 };
+  const storage = new Map([[key, JSON.stringify({ name: remote.name, playing: true })]]);
+  let ready = false;
+  const { context, run } = await player({
+    initializeOnly: true, storage,
+    library: () => ({ archive_unavailable: !ready, recordings: ready ? [remote] : [] })
+  });
+  const fetch = context.fetch;
+  let attempts = 0;
+  let finish;
+  context.fetch = async (url, options) => {
+    if (url.endsWith("/info")) {
+      if (++attempts === 1) throw new Error("timeout");
+      await new Promise(resolve => { finish = resolve; });
+    }
+    return fetch(url, options);
+  };
+  ready = true;
+  await run("refresh()");
+  await tick();
+  assert.equal(JSON.parse(storage.get(key)).name, remote.name);
+  assert.equal(JSON.parse(storage.get(key)).playing, true);
+  await run("refresh()");
+  await run("refresh()");
+  assert.equal(attempts, 2);
+  finish();
+  await tick();
+  await run("refresh()");
+  assert.equal(attempts, 2);
+  assert.equal(run("currentPosition()"), 45);
+  assert.equal(run("view.media.paused"), false);
+});
+
+test("removing a local copy cancels pending playback restoration", async () => {
+  const key = "twitch-listener-player-v1";
+  const file = { name: "saved.ts", archived: true };
+  const storage = new Map([[key, JSON.stringify({ name: file.name, playing: true })]]);
+  let ready = false;
+  const { context, run } = await player({
+    initializeOnly: true, storage,
+    library: () => ({ archive_unavailable: !ready, recordings: ready ? [file] : [] })
+  });
+  context.window.confirm = () => true;
+  const fetch = context.fetch;
+  context.fetch = (url, options) => {
+    if (url.endsWith("/info") && !file.remote) {
+      return new Promise((_, reject) => options.signal.addEventListener("abort", () => reject(new Error("aborted"))));
+    }
+    if (options?.method === "DELETE") file.remote = true;
+    return fetch(url, options);
+  };
+  ready = true;
+  await run("refresh()");
+  assert.equal(run("view.current"), file.name);
+  await run("deleteRecording(view.current)");
+  await tick();
+  assert.equal(file.remote, true);
+  assert.equal(run("view.current"), null);
+  assert.equal(JSON.parse(storage.get(key)).name, null);
+});

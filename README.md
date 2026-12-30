@@ -57,6 +57,26 @@ Install rclone on the computer running the listener and authorize a private Goog
 
 Set `archive_evict` to `true` to reclaim local space automatically. The listener keeps the last seven days of recordings and enough of the newest older recordings to retain at least 10 GB locally when the library is that large. It also keeps favorites. Each pass prioritizes watched recordings, then older recordings. The first pass moves up to 10 GB of eligible media. Subsequent passes can move a larger recording on its own. Automatic moves and **Remove local copy** require playable media on Drive and matching checksums for the media and any local chat sidecar. Watched status, progress, favorites, and bookmarks stay with the original library entry.
 
+### Drive playback
+
+The listener starts a private, read-only `rclone serve http` process on a random loopback port when needed. A catalog change starts a new process on demand while existing streams finish on the previous one. Shutdown waits up to two seconds for the processes to exit.
+
+For files up to 512 KiB, FFprobe and FFmpeg share a temporary copy. For larger fragmented MP4 audio and MPEG-TS recordings, the listener samples the beginning and end. It requests both in parallel for recognized formats. For unfamiliar recordings, the end request starts after two seconds if the header is still pending and is canceled if unnecessary. If samples are misaligned or decoding fails, FFmpeg can read the original recording through the proxy.
+
+### Verification and cleanup
+
+The listener checks sample and proxy response lengths and byte ranges against the Drive catalog. It checks the MD5 when available for complete small files and fragmented audio samples that expand to the full recording. Before local removal, FFmpeg must decode a sample from every track the player uses. The full local recording and any local chat must match the Drive checksums.
+
+A failed playback check keeps local files and delays automatic removal of that recording for at least an hour. Cleanup alternates between new candidates and overdue retries when both queues have work. A failed Drive listing leaves the last known library visible with a warning.
+
+### Caching and retries
+
+Requests for the same revision share a metadata check. Successful catalog refreshes discard obsolete playback information and format hints. The optional `archive-formats.json` cache beside the config stores scheduling hints by checksum and size. A failed fallback clears the hint so the next check reads the header again. Canceling playback preserves the hint. Hints never replace verification. Failed cache writes retry after one second with exponential backoff capped at one minute. Shutdown waits up to two seconds for an active save.
+
+Playback checks share a 75-second deadline. Each sample gets up to 22 seconds on the first attempt, 24 on the second, and the remaining time on the third, subject to network timeouts. The proxy reserves time for a retry when FFprobe or FFmpeg is waiting for response headers. Fragmented audio seeks share a 45-second setup budget across the initial request and retry. After setup, stalled reads time out after 45 seconds. Continuous playback has no time limit.
+
+Up to two different recordings can be downloaded at once. If both slots are busy, retry after one finishes.
+
 ## Listener on Windows
 
 The listener is a small Go web server bound to `127.0.0.1` by default. It reads completed `.ts` files from the configured folder, plays AAC audio and H.264/AAC video using FFmpeg, and stores watched status and playback positions in the ignored `listener/state.json`. It does not keep converted copies of the recordings. Playback controls include seeking, volume, and fullscreen for video. Recordings with a chat sidecar have a Chat button; the panel shows messages up to the current playback position and follows playback or seeking. Click a video to play or pause it, and double-click to toggle fullscreen. Recordings resume where you left off, including recordings marked watched; positions are saved during playback, on pause, and when the tab closes. The browser also saves the open recording, its current position, playback state, volume, search, filter, and sort in `localStorage`, restoring them after a reload. Browsers may require a click on Play before audio or video can resume. A recording is marked watched when playback reaches the end and starts the next unwatched recording in the current order, while keeping its final position. Interrupted streams retry from the last listening position, and each recording has a versioned browser-local position backup if a progress save fails. Older device backups cannot replace newer server progress. Progress saves are sent immediately, including when the page closes; the server rejects delayed or stale writes. If another device has saved newer progress, reload the player before continuing to save from the older tab. Playback stops when no unwatched item remains after it. You can also mark one or selected files watched or unwatched, or mark the whole library watched. Each file has a delete button that asks for confirmation before permanently removing that local copy, its saved status, bookmarks, and its matching chat sidecar.
