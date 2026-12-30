@@ -40,6 +40,8 @@ Increment both version fields in `android/app/build.gradle`, update the versione
 
 You can also open [Android release](https://github.com/TheGP/TwitchRecorder/actions/workflows/android-release.yml) and choose **Run workflow** on `master`. Leave **Publish** unchecked to test the build and signature. Check it to publish a new version directly from `master`.
 
-The workflow checks that the commit is on `master` and the version code exceeds every published Android version. Each publish attempt rechecks the current releases. Preserve the Android versionCode line in release notes. Retry a failed publication from the same commit within 30 days. After the artifact expires, rerun all jobs to rebuild it. A matching tag or draft can be reused. Published releases cannot be overwritten.
+The workflow checks that the commit is on `master` and the version code exceeds every published Android version. Each publish attempt rechecks the current releases. Preserve the Android versionCode line in release notes. A matching tag or draft can be reused. Published releases cannot be overwritten.
+
+Within 30 days of the original run, retry failed jobs or rerun all jobs if the artifact is missing. After 30 days, start a new run from the original release tag, for example `gh workflow run android-release.yml --ref android-v0.8 --raw-field publish=true`. If the tag is missing, push it at the original commit to trigger a fresh build.
 
 The `android-release` environment accepts only `master` and `android-v*` tags. The repository owner must approve the environment in GitHub Actions before signing, including for a test run. It holds the signing secrets `ANDROID_KEYSTORE_BASE64` (PKCS12, alias `listener`) and `ANDROID_KEYSTORE_PASSWORD`. Keep a secure backup of the original signing key and password outside the repository.

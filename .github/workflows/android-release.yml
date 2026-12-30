@@ -90,7 +90,7 @@ jobs:
           PUBLISH: 'true'
         run: |
           sha256sum --check TwitchListener.apk.sha256
-          python3 .github/android_release.py output-metadata.json >> "$GITHUB_OUTPUT"
+          python3 .github/android_release.py output-metadata.json "$RUNNER_TEMP/draft.md" >> "$GITHUB_OUTPUT"
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -105,7 +105,7 @@ jobs:
           Android versionCode: $VERSION_CODE"
           if [[ "$DRAFT" == true ]]; then
             gh release upload "$RELEASE_TAG" TwitchListener.apk TwitchListener.apk.sha256 --clobber
-            gh release edit "$RELEASE_TAG" --notes "$notes" --draft=false
+            gh release edit "$RELEASE_TAG" --notes-file "$RUNNER_TEMP/draft.md" --draft=false
           else
             gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" \
               --title "Twitch Listener for Android ${RELEASE_TAG#android-v}" \
